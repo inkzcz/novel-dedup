@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-NAS TXT 小说查重与安全清理服务 (Novel Duplicate Finder) v1.4.0
+NAS TXT 小说查重与安全清理服务 (Novel Duplicate Finder) v1.5.0
 
 核心特性（纯 Python 3.11+ 标准库，零爬虫/视频/第三方依赖）：
 1. 10万+ 大规模书库高性能与极低空闲内存引擎：
@@ -8,11 +8,14 @@ NAS TXT 小说查重与安全清理服务 (Novel Duplicate Finder) v1.4.0
    - 冷启动按需延迟加载分组快照 + 空闲 TTL 自动卸载缓存 + Linux glibc malloc_trim(0) 主动归还物理页，大幅消除任务后 ~300MB 闲置驻留；
    - GroupFileView / DuplicateGroup 全量启用 __slots__ 与零深拷贝 to_dict() 序列化，SQLite 禁用 mmap、限制页缓存并在任务后自动截断 WAL；
    - SQLite 批量事务持久化指纹缓存（每 500 文件或 15s 批量提交，严禁逐文件写盘/fsync）。
-2. 多维排序与按相似度确定性排序：
+2. 纯本地离线简繁通配查重：
+   - 内置 2499 组繁简汉字、港台异体字与引号对称归一化映射（按需懒加载并在空闲时释放，0 常驻内存开销，绝不修改原小说文件及原始路径/摘要）；
+   - 支持通过环境变量 ENABLE_TRAD_TO_SIMP、命令行或 WebUI/API 开关自由控制，并与 SQLite 断点指纹库模式自动联动校验。
+3. 多维排序与按相似度确定性排序：
    - 支持按相似度升降序（默认降序）及确定性多级 tie-breaker（组类型 -> 可释放字节 -> 最大字数 -> 文件数 -> 基准路径字典序），支持候选集预过滤且完全向后兼容。
-3. 断点续传与异常/重启恢复：
+4. 断点续传与异常/重启恢复：
    - 支持中断或容器重启后选择“接着断点继续扫描”或“重新全量扫描”，原子 JSON 落盘保留阶段成果。
-4. 批量安全隔离实时进度条 + 审计日志 + 一键无损还原 + 动态版本号回显。
+5. 批量安全隔离实时进度条 + 审计日志 + 一键无损还原 + 动态版本号回显。
 """
 
 from __future__ import annotations
@@ -44,7 +47,24 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 
-APP_VERSION = os.environ.get("APP_VERSION", "1.4.0").strip() or "1.4.0"
+APP_VERSION = os.environ.get("APP_VERSION", "1.5.0").strip() or "1.5.0"
+
+
+def _parse_bool_flag(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on", "y"):
+        return True
+    if s in ("0", "false", "no", "off", "n"):
+        return False
+    return default
+
+
+# 默认开启离线简繁归一化匹配（支持环境变量 ENABLE_TRAD_TO_SIMP=0/1 控制）
+DEFAULT_ENABLE_T2S = _parse_bool_flag(os.environ.get("ENABLE_TRAD_TO_SIMP"), True)
 
 # ==================== 全局性能与内存保护常量 ====================
 
@@ -127,17 +147,38 @@ def _safe_format_mtime(mtime: float) -> str:
         return "未知时间"
 
 
-# Linux glibc malloc_trim 句柄缓存（用于在 gc.collect 后将空闲堆页主动归还操作系统，解决无任务时 RSS 居高不下问题）
+# Linux glibc malloc_trim 句柄缓存与离线简繁映射懒加载表（空闲回收时一并卸载，零闲置内存负担）
 _LIBC_MALLOC_TRIM: Any = None
 _LIBC_CHECKED: bool = False
+_T2S_TABLE: Optional[Dict[int, int]] = None
+
+# 离线繁简/港台异体字及引号对称归一化字符表（2499 组幂等映射，仅用于计算指纹与相似度，绝不改动原文件）
+_T2S_TRAD = "「」『』丟並乾亂亙亞伋伕佇佈佔佪併來侖侶侷俁係俠倀倆倉個們倖倣倫偉側偵偺偽傑傖傘備傢傭傯傳傴債傷傾僂僅僇僉僑僕僥僨僱價儀儂億儅儈儉儐儔儕儘償優儲儷儸儺儻儼兇兌兒兗內兩冊冑冪凈凍凜凱別刪剄則剋剎剛剝剮剴創剷劃劇劉劊劌劍劑劔劻勁動勗務勛勝勞勢勣勦勱勵勸勻匭匯匱區協卹卻厙厭厲厴參叢吋吳吶呂呎咼員唄唸問啓啞啟啣喚喪喫喬單喲嗆嗇嗎嗚嗩嗶嘆嘍嘔嘖嘗嘜嘩嘮嘯嘰嘵嘸噁噓噠噥噦噯噲噴噸噹嚀嚇嚌嚐嚕嚙嚥嚦嚨嚮嚳嚴嚶囀囁囂囅囈囉囌囑囪圇國圍園圓圖團坰埡執堅堊堝堯報場堿塊塋塏塒塗塢塤塵塹墊墑墜墮墳墻墾壇壎壓壘壙壚壞壟壢壩壯壺壽夠夢夥夾奐奧奩奪奮妝妳姍姦姪娛婁婦婭媧媯媼媽嫗嫵嫻嬈嬋嬌嬙嬝嬡嬤嬪嬰嬸孃孌孫學孿宮寢實寧審寫寬寵寶將專尋對導尷屆屜屝屢層屨屬岡岧峯峴島峽崍崗崙崠崢崳嵐嵒嶁嶄嶇嶗嶠嶧嶸嶺嶼嶽巋巑巒巔巖巰巹帥師帳帶幀幃幗幘幟幣幫幬幹幾庂庫廁廂廄廈廚廝廟廠廡廢廣廩廬廱廳弒弔弳張強彆彈彊彌彎彙彥彫彿後徑從徠復徬徹恆恥悅悵悶悽惡惱惲惻愛愜愨愴愷愾慄慇態慍慘慚慟慣慪慫慮慳慶慼憂憊憐憑憒憚憤憫憮憲憶懇應懌懍懞懟懣懨懲懶懷懸懺懼懾戀戇戉戔戧戩戰戲戶扐扠扢扺抃抆抎抴拋挶挾捍捨捫捲掃掄掙掛採揀揚換揮揹搆損搖搗搟搶摑摜摟摯摳摶摻撈撐撓撚撟撢撣撥撫撲撳撻撾撿擁擄擇擊擋擔據擠擣擬擯擰擱擲擴擷擺擻擼擾攄攆攏攔攖攙攛攜攝攢攣攤攪攬攷敗敘敵數斂斃斕斬斷於旂昇時晉晝晞暈暉暘暢暫暱暸曄曆曇曉曖曠曬書會朧朮杇東枙枴柵桿梔條梟棄棖棗棟棧棲椏楊楓楨業極榦榪榮榿槃構槍槓槧槨槳樁樂樅樑樓標樞樣樸樹樺橈橋機橢橫檁檉檔檜檢檣檯檳檸檻櫃櫓櫚櫛櫝櫞櫟櫥櫧櫨櫪櫬櫳櫸櫺櫻欄權欏欒欖欞欽歎歐歟歡歲歷歸歿殘殞殤殫殮殯殲殺殼毀毆毌毬毿氈氌氣氫氬氳氾汍汎汙決沒沖況洩洶浬浹涇涼淒淚淥淨淪淵淶淺渙減渦測渾湊湞湧湯溈準溝溫溼滄滅滌滎滬滯滲滷滸滾滿漁漚漢漣漬漲漸漿潁潑潔潛潟潤潯潰潷潿澀澆澇澗澠澤澩澮澱濁濃濕濘濛濟濤濫濰濱濺濼濾瀅瀆瀉瀋瀏瀕瀘瀝瀟瀠瀧瀨瀰瀲瀾灃灄灑灕灘灝灣灤災為烏烴無煉煒煙煢煥煩煬熒熗熱熾燁燄燈燉燐燒燙燜營燦燬燭燴燼燾爍爐爛爭爺爾牀牆牘牠牪牴牽犖犛犢犧狀狹狽猙猶猻獄獅獎獨獪獫獮獰獲獵獷獸獺獻獼玀玆玨珮現琺琿瑋瑣瑤瑩瑪瑯璉璣璦環璽瓊瓏瓔瓖瓚甌甕產甦畝畢畧畫畬異當疇疊疿痙痠痲痳痺瘋瘍瘓瘞瘡瘧瘺療癆癇癉癘癟癡癢癤癥癩癬癭癮癰癱癲發皚皰皸皺皻盜盞盡監盤盧盪眥眾睏睜睞睪瞇瞞瞭瞼矇矓矚矯砲硃硤硨硯碩碭確碼磚磣磧磯磽礎礙礦礪礫礬礱祂祅祇祐祕祿禍禎禦禪禮禰禱禿秈稅稈稜稟種稱穀穌積穎穡穢穩穫窩窪窮窯窶窺竄竅竇竊競笻筆筍筧箄箇箋箏節範築篋篠篤篩篳簀簍簑簞簡簣簫簷簽簾籃籌籐籜籟籠籤籥籩籪籬籮籲粧粵糝糞糢糧糰糲糴糶糾紀紂約紅紆紇紈紉紋納紐紓純紕紗紙級紛紜紡細紱紲紳紹紺紼紿絀終絃組絆絎結絕絛絞絡絢給絨統絲絳絹綁綃綆綈綏經綜綞綠綢綣綫綬維綰綱網綴綵綸綹綺綻綽綾綿緄緇緊緋緒緗緘緙線緝緞締緡緣緦編緩緬緯緱緲練緶緹緻縈縉縊縋縐縑縚縛縝縞縟縣縫縭縮縯縱縲縳縴縵縶縷縹總績繃繅繆繈繒織繕繚繞繡繢繩繪繫繭繯繰繳繹繼繽繾纈纊續纍纏纓纔纖纘纜缽罈罌罰罵罷羅羆羈羋羣羥羨義習翹耑耬聖聞聯聰聲聳聵聶職聹聽聾肅脅脈脛脣脧脩脫脹腎腡腦腫腳腸膃膚膠膩膽膾膿臉臍臏臘臚臟臠臥臨臺與興舉舊舘艙艣艤艦艫艱艷艸芐芻苧茍茲荊莊莖莢莧華菴萇萊萬萵葉葒著葦葯葷蒔蒞蒼蓀蓋蓮蓯蓽蔆蔔蔞蔣蔥蔦蔭蕁蕆蕎蕓蕕蕘蕢蕩蕪蕭蕷薈薊薌薑薔薟薦薧薩薺藉藍藎藝藥藪藶藷藹藺蘄蘆蘇蘊蘋蘗蘚蘞蘢蘭蘺蘿處虛虜號虧蛺蛻蜆蝕蝦蝸螄螞螢螻蟄蟈蟣蟬蟯蟲蟶蟻蠅蠆蠐蠑蠔蠟蠣蠱蠶蠻衆衊術衛衝衞衹袞裊裏補裝裡製複褲褳褸褻襖襝襠襤襪襬襯襲覆覈見規覓視覘覡覦親覬覯覲覷覺覽覿觀觔觴觶觸訂訃計訊訌討訐訓訕訖託記訛訝訟訢訣訥訪設許訴訶診註証詁詆詎詐詒詔評詘詛詞詠詡詢詣試詩詫詬詭詮詰話該詳詵詼詿誄誅誆誇誌認誑誒誕誘誚語誠誡誣誤誥誦誨說誰課誶誹誼調諂諄談諉請諍諏諑諒論諗諛諜諞諢諤諦諧諫諭諮諱諳諶諷諸諺諼諾謀謁謂謄謅謊謎謐謔謖謗謙謚講謝謠謨謫謬謳謹謾證譎譏譖識譙譚譜譟譫譯議譴護譽讀變讎讒讓讕讖讚讜讞豈豎豐豔豬貍貓貝貞負財貢貧貨販貪貫責貯貰貲貳貴貶買貸貺費貼貽貿賀賁賂賃賄賅資賈賊賑賒賓賕賚賜賞賠賡賢賣賤賦賧質賬賭賴賺賻購賽賾贄贅贈贊贍贏贐贓贖贗贛趕趙趨趲跡跼踐踡踫踴蹌蹕蹠蹣蹤蹺躉躊躋躍躑躒躓躕躚躡躥躦躪軀車軋軌軍軒軔軛軟軫軸軹軺軻軼軾較輅輇載輊輒輓輔輕輛輜輝輞輟輥輦輩輪輯輳輸輻輾輿轂轄轅轆轉轍轎轔轟轡轢轤辦辭辮辯農迆迴迺逕這連週進遊運過達違遙遜遞遠適遲遷選遺遼邁還邇邊邏邐邨郃郟郵鄆鄉鄒鄔鄖鄧鄭鄰鄲鄴鄶鄺酈醃醜醞醫醬釀釁釃釅釋釐釓釔釕釗釘釙針釣釤釦釧釩釬釵釷釹鈀鈁鈄鈉鈍鈐鈑鈔鈕鈞鈣鈥鈦鈧鈮鈰鈳鈴鈷鈸鈹鈺鈽鈾鈿鉀鉅鉆鉈鉉鉋鉍鉑鉗鉚鉛鉞鉤鉦鉬鉭鉸鉺鉻鉿銀銃銅銑銓銖銘銚銜銠銣銥銦銨銩銪銫銬銲銳銷銹銻銼鋁鋃鋅鋇鋌鋏鋒鋝鋟鋤鋦鋨鋪鋮鋯鋰鋱鋸鋼錁錄錆錈錐錒錕錘錙錚錛錟錠錢錦錨錫錮錯錳錶錸鍆鍇鍊鍋鍍鍔鍘鍛鍤鍥鍬鍰鍵鍶鍺鍾鎂鎊鎔鎖鎗鎘鎢鎣鎦鎧鎩鎪鎬鎮鎰鎳鎵鏃鏇鏈鏌鏍鏑鏗鏘鏜鏝鏞鏟鏡鏢鏤鏨鏵鏷鏹鏽鐃鐉鐋鐐鐒鐓鐔鐘鐙鐠鐨鐫鐮鐲鐳鐵鐸鐺鐽鐿鑄鑊鑌鑑鑒鑠鑣鑤鑭鑰鑲鑷鑼鑽鑾鑿長門閂閃閆閉開閌閎閏閑閒間閔閘閡閣閤閥閨閩閫閬閭閱閶閹閻閼閽閾閿闃闆闈闊闋闌闐闔闕闖關闞闡闢闥阨阯陘陜陝陣陰陳陸陽隄隉隊階隕際隨險隱隴隸隻雋雖雙雛雜雞離難雲電霑霤霧霽靂靄靈靚靜靦靨鞏鞦韁韃韆韉韋韌韓韙韜韞韻響頁頂頃項順頇須頊頌頎頏預頑頒頓頗領頜頡頤頦頭頰頷頸頹頻顆題額顎顏顓願顙顛類顢顥顧顫顯顰顱顳顴風颮颯颱颳颶颺颼飄飆飛飢飩飪飫飭飯飲飴飼飽飾餃餅餉養餌餑餒餓餘餚餛餞餡館餳餵餼餽餾餿饃饅饈饉饋饌饑饒饗饜饞馬馭馮馱馳馴駁駐駑駒駔駕駘駙駛駝駟駢駭駱駿騁騅騍騎騏騖騙騫騭騮騰騶騷騸騾驀驁驂驃驄驅驊驍驏驕驗驚驛驟驢驤驥驪骯髏髒體髕髖髮鬆鬍鬚鬢鬥鬧鬨鬩鬮鬱魎魘魚魯魴魷鮐鮑鮒鮚鮞鮪鮫鮭鮮鯀鯁鯇鯉鯊鯔鯖鯛鯡鯢鯤鯧鯨鯪鯫鯰鯽鰈鰉鰍鰒鰓鰣鰥鰨鰩鰭鰱鰲鰳鰷鰹鰻鰾鱈鱉鱒鱔鱖鱗鱘鱟鱧鱭鱷鱸鱺鳥鳧鳩鳳鳴鳶鴆鴇鴉鴕鴛鴝鴟鴣鴦鴨鴯鴰鴻鴿鵂鵑鵒鵓鵜鵝鵠鵡鵪鵬鵯鵲鶇鶉鶘鶚鶩鶯鶱鶴鶻鶼鶿鷂鷓鷗鷙鷚鷥鷦鷯鷲鷳鷴鷸鷹鷺鸕鸚鸛鸝鸞鹵鹹鹺鹼鹽麗麥麩麵麼黃黌點黨黲黴黷黽黿鼇鼉鼕鼴齊齋齏齒齔齙齜齟齠齡齣齦齧齪齬齲齷龍龐龔龕龜"
+_T2S_SIMP = "“”‘’丢并干乱亘亚汲夫伫布占徊并来仑侣局俣系侠伥俩仓个们幸仿伦伟侧侦咱伪杰伧伞备家佣偬传伛债伤倾偻仅戮佥侨仆侥偾雇价仪侬亿当侩俭傧俦侪尽偿优储俪罗傩傥俨凶兑儿兖内两册胄幂净冻凛凯别删刭则克刹刚剥剐剀创铲划剧刘刽刿剑剂剑匡劲动勖务勋胜劳势积剿劢励劝匀匦汇匮区协恤却厍厌厉厣参丛寸吴呐吕尺呙员呗念问启哑启衔唤丧吃乔单哟呛啬吗呜唢哔叹喽呕啧尝唛哗唠啸叽哓呒恶嘘哒哝哕嗳哙喷吨当咛吓哜尝噜啮咽呖咙向喾严嘤啭嗫嚣冁呓罗苏嘱囱囵国围园圆图团垧垭执坚垩埚尧报场碱块茔垲埘涂坞埙尘堑垫墒坠堕坟墙垦坛埙压垒圹垆坏垄坜坝壮壶寿够梦伙夹奂奥奁夺奋妆你姗奸侄娱娄妇娅娲妫媪妈妪妩娴娆婵娇嫱袅嫒嬷嫔婴婶娘娈孙学孪宫寝实宁审写宽宠宝将专寻对导尴届屉扉屡层屦属冈迢峰岘岛峡崃岗仑岽峥嵛岚岩嵝崭岖崂峤峄嵘岭屿岳岿漓峦巅岩巯卺帅师帐带帧帏帼帻帜币帮帱干几仄库厕厢厩厦厨厮庙厂庑废广廪庐痈厅弑吊弪张强别弹强弥弯汇彦雕佛后径从徕复旁彻恒耻悦怅闷凄恶恼恽恻爱惬悫怆恺忾栗殷态愠惨惭恸惯怄怂虑悭庆戚忧惫怜凭愦惮愤悯怃宪忆恳应怿檩蒙怼懑恹惩懒怀悬忏惧慑恋戆钺戋戗戬战戏户仂叉扦抵拚擦殒曳抛局挟扞舍扪卷扫抡挣挂采拣扬换挥背构损摇捣擀抢掴掼搂挚抠抟掺捞撑挠捻挢掸掸拨抚扑揿挞挝捡拥掳择击挡担据挤捣拟摈拧搁掷扩撷摆擞撸扰摅撵拢拦撄搀撺携摄攒挛摊搅揽考败叙敌数敛毙斓斩断于旗升时晋昼曦晕晖阳畅暂昵了晔历昙晓暧旷晒书会胧术圬东栀拐栅杆栀条枭弃枨枣栋栈栖桠杨枫桢业极干杩荣桤盘构枪杠椠椁桨桩乐枞梁楼标枢样朴树桦桡桥机椭横檩柽档桧检樯台槟柠槛柜橹榈栉椟橼栎橱槠栌枥榇栊榉棂樱栏权椤栾榄棂钦叹欧欤欢岁历归殁残殒殇殚殓殡歼杀壳毁殴毋球毵毡氇气氢氩氲泛丸泛污决没冲况泄汹里浃泾凉凄泪渌净沦渊涞浅涣减涡测浑凑浈涌汤沩准沟温湿沧灭涤荥沪滞渗卤浒滚满渔沤汉涟渍涨渐浆颍泼洁潜泻润浔溃滗涠涩浇涝涧渑泽泶浍淀浊浓湿泞蒙济涛滥潍滨溅泺滤滢渎泻渖浏濒泸沥潇潆泷濑弥潋澜沣滠洒漓滩灏湾滦灾为乌烃无炼炜烟茕焕烦炀荧炝热炽烨焰灯炖磷烧烫焖营灿毁烛烩烬焘烁炉烂争爷尔床墙牍它瘪抵牵荦犁犊牺状狭狈狰犹狲狱狮奖独狯猃猕狞获猎犷兽獭献猕猡兹珏佩现珐珲玮琐瑶莹玛琅琏玑瑷环玺琼珑璎镶瓒瓯瓮产苏亩毕略画畲异当畴叠痱痉酸麻麻痹疯疡痪瘗疮疟瘘疗痨痫瘅疠瘪痴痒疖症癞癣瘿瘾痈瘫癫发皑疱皲皱隳盗盏尽监盘卢荡眦众困睁睐睾眯瞒了睑蒙胧瞩矫炮朱硖砗砚硕砀确码砖碜碛矶硗础碍矿砺砾矾砻他祆只佑秘禄祸祯御禅礼祢祷秃籼税秆棱禀种称谷稣积颖穑秽稳获窝洼穷窑窭窥窜窍窦窃竞筇笔笋笕箅个笺筝节范筑箧筱笃筛筚箦篓蓑箪简篑箫檐签帘篮筹藤箨籁笼签龠笾簖篱箩吁妆粤糁粪馍粮团粝籴粜纠纪纣约红纡纥纨纫纹纳纽纾纯纰纱纸级纷纭纺细绂绁绅绍绀绋绐绌终弦组绊绗结绝绦绞络绚给绒统丝绦绢绑绡绠绨绥经综缍绿绸绻线绶维绾纲网缀彩纶绺绮绽绰绫绵绲缁紧绯绪缃缄缂线缉缎缔缗缘缌编缓缅纬缑缈练缏缇致萦缙缢缒绉缣绦缚缜缟缛县缝缡缩演纵缧缚纤缦絷缕缥总绩绷缫缪襁缯织缮缭绕绣缋绳绘系茧缳缲缴绎继缤缱缬纩续累缠缨才纤缵缆钵坛罂罚骂罢罗罴羁芈群羟羡义习翘端耧圣闻联聪声耸聩聂职聍听聋肃胁脉胫唇睃修脱胀肾脶脑肿脚肠腽肤胶腻胆脍脓脸脐膑腊胪脏脔卧临台与兴举旧馆舱橹舣舰舻艰艳艹苄刍苎苟兹荆庄茎荚苋华庵苌莱万莴叶荭着苇药荤莳莅苍荪盖莲苁荜菱卜蒌蒋葱茑荫荨蒇荞芸莸荛蒉荡芜萧蓣荟蓟芗姜蔷莶荐槁萨荠借蓝荩艺药薮苈薯蔼蔺蕲芦苏蕴苹蘖藓蔹茏兰蓠萝处虚虏号亏蛱蜕蚬蚀虾蜗蛳蚂萤蝼蛰蝈虮蝉蛲虫蛏蚁蝇虿蛴蝾蚝蜡蛎蛊蚕蛮众蔑术卫冲卫只衮袅里补装里制复裤裢褛亵袄裣裆褴袜摆衬袭复核见规觅视觇觋觎亲觊觏觐觑觉览觌观筋觞觯触订讣计讯讧讨讦训讪讫托记讹讶讼欣诀讷访设许诉诃诊注证诂诋讵诈诒诏评诎诅词咏诩询诣试诗诧诟诡诠诘话该详诜诙诖诔诛诓夸志认诳诶诞诱诮语诚诫诬误诰诵诲说谁课谇诽谊调谄谆谈诿请诤诹诼谅论谂谀谍谝诨谔谛谐谏谕谘讳谙谌讽诸谚谖诺谋谒谓誊诌谎谜谧谑谡谤谦谥讲谢谣谟谪谬讴谨谩证谲讥谮识谯谭谱噪谵译议谴护誉读变雠谗让谰谶赞谠谳岂竖丰艳猪狸猫贝贞负财贡贫货贩贪贯责贮贳赀贰贵贬买贷贶费贴贻贸贺贲赂赁贿赅资贾贼赈赊宾赇赉赐赏赔赓贤卖贱赋赕质账赌赖赚赙购赛赜贽赘赠赞赡赢赆赃赎赝赣赶赵趋趱迹局践蜷碰踊跄跸跖蹒踪跷趸踌跻跃踯跞踬蹰跹蹑蹿躜躏躯车轧轨军轩轫轭软轸轴轵轺轲轶轼较辂辁载轾辄挽辅轻辆辎辉辋辍辊辇辈轮辑辏输辐辗舆毂辖辕辘转辙轿辚轰辔轹轳办辞辫辩农迤回乃迳这连周进游运过达违遥逊递远适迟迁选遗辽迈还迩边逻逦村合郏邮郓乡邹邬郧邓郑邻郸邺郐邝郦腌丑酝医酱酿衅酾酽释厘钆钇钌钊钉钋针钓钐扣钏钒钎钗钍钕钯钫钭钠钝钤钣钞钮钧钙钬钛钪铌铈钶铃钴钹铍钰钸铀钿钾钜钻铊铉刨铋铂钳铆铅钺钩钲钼钽铰铒铬铪银铳铜铣铨铢铭铫衔铑铷铱铟铵铥铕铯铐焊锐销锈锑锉铝锒锌钡铤铗锋锊锓锄锔锇铺铖锆锂铽锯钢锞录锖锩锥锕锟锤锱铮锛锬锭钱锦锚锡锢错锰表铼钔锴链锅镀锷铡锻锸锲锹锾键锶锗钟镁镑熔锁枪镉钨蓥镏铠铩锼镐镇镒镍镓镞镟链镆镙镝铿锵镗镘镛铲镜镖镂錾铧镤镪锈铙铣铴镣铹镦镡钟镫镨镄镌镰镯镭铁铎铛钽镱铸镬镔监鉴铄镳刨镧钥镶镊锣钻銮凿长门闩闪闫闭开闶闳闰闲闲间闵闸阂阁合阀闺闽阃阆闾阅阊阉阎阏阍阈阌阒板闱阔阕阑阗阖阙闯关阚阐辟闼厄址陉陕陕阵阴陈陆阳堤陧队阶陨际随险隐陇隶只隽虽双雏杂鸡离难云电沾溜雾霁雳霭灵靓静腼靥巩秋缰鞑千鞯韦韧韩韪韬韫韵响页顶顷项顺顸须顼颂颀颃预顽颁顿颇领颌颉颐颏头颊颔颈颓频颗题额颚颜颛愿颡颠类颟颢顾颤显颦颅颞颧风飑飒台刮飓扬飕飘飙飞饥饨饪饫饬饭饮饴饲饱饰饺饼饷养饵饽馁饿余肴馄饯馅馆饧喂饩馈馏馊馍馒馐馑馈馔饥饶飨餍馋马驭冯驮驰驯驳驻驽驹驵驾骀驸驶驼驷骈骇骆骏骋骓骒骑骐骛骗骞骘骝腾驺骚骟骡蓦骜骖骠骢驱骅骁骣骄验惊驿骤驴骧骥骊肮髅脏体髌髋发松胡须鬓斗闹哄阋阄郁魉魇鱼鲁鲂鱿鲐鲍鲋鲒鲕鲔鲛鲑鲜鲧鲠鲩鲤鲨鲻鲭鲷鲱鲵鲲鲳鲸鲮鲰鲶鲫鲽鳇鳅鳆鳃鲥鳏鳎鳐鳍鲢鳌鳓鲦鲣鳗鳔鳕鳖鳟鳝鳜鳞鲟鲎鳢鲚鳄鲈鲡鸟凫鸠凤鸣鸢鸩鸨鸦鸵鸳鸲鸱鸪鸯鸭鸸鸹鸿鸽鸺鹃鹆鹁鹈鹅鹄鹉鹌鹏鹎鹊鸫鹑鹕鹗鹜莺骞鹤鹘鹣鹚鹞鹧鸥鸷鹨鸶鹪鹩鹫鹇鹇鹬鹰鹭鸬鹦鹳鹂鸾卤咸鹾硷盐丽麦麸面麽黄黉点党黪霉黩黾鼋鳌鼍冬鼹齐斋齑齿龀龅龇龃龆龄出龈啮龊龉龋龌龙庞龚龛龟"
+
+
+def normalize_trad_to_simp(text: str) -> str:
+    """
+    将输入文本中的繁体字、港台常见异体字及繁体引号离线归一化为简体形式（C 层 str.translate 高速转换）。
+    映射表按需延迟构建，并在空闲内存回收 (release_idle_memory) 时自动释放字典缓存。
+    """
+    global _T2S_TABLE
+    if not text:
+        return ""
+    tbl = _T2S_TABLE
+    if tbl is None:
+        tbl = str.maketrans(_T2S_TRAD, _T2S_SIMP)
+        _T2S_TABLE = tbl
+    return text.translate(tbl)
 
 
 def release_idle_memory() -> bool:
     """
-    主动执行垃圾回收并尝试调用 Linux glibc malloc_trim(0) 将已释放的堆内存页归还内核。
+    主动卸载按需构建的繁简字典缓存、执行垃圾回收并尝试调用 Linux glibc malloc_trim(0) 将空闲堆页归还内核。
     返回: 是否成功调用了底层 malloc_trim。
     """
-    global _LIBC_MALLOC_TRIM, _LIBC_CHECKED
+    global _LIBC_MALLOC_TRIM, _LIBC_CHECKED, _T2S_TABLE
+    _T2S_TABLE = None
     gc.collect()
     if not _LIBC_CHECKED:
         _LIBC_CHECKED = True
@@ -292,9 +333,10 @@ def strip_discuz_and_noise(text: str) -> str:
     return "\n".join(out_lines)
 
 
-def extract_core_title(stem: str) -> str:
-    """提取去除进度/副本标记后的核心书名。"""
-    t = VOLATILE_TITLE_RE.sub("", stem)
+def extract_core_title(stem: str, enable_t2s: bool = True) -> str:
+    """提取去除进度/副本标记后的核心书名（开启简繁通配时先做繁转简，确保《凡人修仙傳（連載）》与《凡人修仙传【全本】》同桶召回）。"""
+    base = normalize_trad_to_simp(stem) if enable_t2s else stem
+    t = VOLATILE_TITLE_RE.sub("", base)
     t = re.split(r"(?:作者[:：\s]|by\s+)", t, maxsplit=1, flags=re.IGNORECASE)[0]
     return NON_PURE_CHAR_RE.sub("", t).lower()
 
@@ -563,7 +605,41 @@ class FingerprintStore:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS cache_meta (
+                        meta_key TEXT PRIMARY KEY,
+                        meta_val TEXT NOT NULL
+                    )
+                    """
+                )
                 conn.commit()
+            finally:
+                conn.close()
+
+    def ensure_t2s_mode(self, enable_t2s: bool) -> bool:
+        """
+        确保 SQLite 断点指纹库的简繁归一化模式与本次扫描设置一致：
+        若用户切换了“简繁通配”开关（或从无标记的旧版数据库升级），自动清空旧模式指纹并记录新模式，防止新旧指纹混用。
+        返回: 是否发生了缓存重置。
+        """
+        desired = "1" if enable_t2s else "0"
+        with self._db_lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT meta_val FROM cache_meta WHERE meta_key = 'enable_t2s'"
+                ).fetchone()
+                current = str(row[0]) if row else None
+                reset = current != desired
+                if reset:
+                    conn.execute("DELETE FROM file_fingerprints")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO cache_meta (meta_key, meta_val) VALUES ('enable_t2s', ?)",
+                        (desired,),
+                    )
+                    conn.commit()
+                return reset
             finally:
                 conn.close()
 
@@ -730,6 +806,7 @@ class NovelDedupService:
         max_file_mb: int = DEFAULT_MAX_FILE_MB,
         state_dir: Optional[Path] = None,
         idle_cache_ttl_sec: int = DEFAULT_IDLE_CACHE_TTL_SEC,
+        default_enable_t2s: bool = DEFAULT_ENABLE_T2S,
     ) -> None:
         self.scan_dir = scan_dir.resolve()
         self.quarantine_dir = quarantine_dir.resolve()
@@ -743,6 +820,7 @@ class NovelDedupService:
         self.default_containment = default_containment
         self.default_similarity = default_similarity
         self.default_min_chars = default_min_chars
+        self.default_enable_t2s = bool(default_enable_t2s)
         self.max_file_bytes = max(1, int(max_file_mb)) * 1024 * 1024
         self.idle_cache_ttl_sec = max(0, int(idle_cache_ttl_sec))
 
@@ -793,6 +871,7 @@ class NovelDedupService:
                 "similarity_threshold": default_similarity,
                 "min_effective_chars": default_min_chars,
                 "max_file_mb": int(max_file_mb),
+                "enable_t2s": bool(default_enable_t2s),
             },
             "summary": {
                 "total_txt_files": 0,
@@ -1227,12 +1306,16 @@ class NovelDedupService:
     # ---------- 文件解析与推荐保留项排序 ----------
 
     def _compute_file_fingerprint(
-        self, full_path: Path, rel_path: str, st: os.stat_result
+        self,
+        full_path: Path,
+        rel_path: str,
+        st: os.stat_result,
+        enable_t2s: bool = True,
     ) -> Tuple[SlimEntry, Tuple[Any, ...]]:
         """
-        读取并清洗单个新/变更文件，生成：
-        1) 驻留内存的极简 SlimEntry；
-        2) 待批量写入 SQLite 的完整持久化元组（含摘要与编码，写完即从 Python 堆释放）。
+        读取并清洗单个新/变更文件（绝不修改原文件）：
+        - 首尾摘要预览 (head_preview / tail_preview) 保留文件原始简繁字形供人工核对；
+        - 当 enable_t2s=True 时，对去空白正文与核心书名先做离线繁转简归一化，再计算 SHA-256 exact_hash 与 BLAKE2b 切块指纹。
         """
         raw = full_path.read_bytes()
         decoded, encoding, has_err = decode_txt_bytes(raw)
@@ -1248,20 +1331,23 @@ class NovelDedupService:
         del cleaned
 
         effective_chars = len(compact)
+        norm_compact = normalize_trad_to_simp(compact) if (enable_t2s and effective_chars > 0) else compact
+        del compact
+
         exact_hash = (
-            hashlib.sha256(compact.encode("utf-8")).hexdigest()
+            hashlib.sha256(norm_compact.encode("utf-8")).hexdigest()
             if effective_chars > 0
             else ""
         )
 
-        pure_text = NON_PURE_CHAR_RE.sub("", compact).lower()
-        del compact
+        pure_text = NON_PURE_CHAR_RE.sub("", norm_compact).lower()
+        del norm_compact
 
         pure_chars = len(pure_text)
         chunk_hashes, hash_mask = extract_deterministic_cdc_hashes(pure_text)
         del pure_text
 
-        core_title = extract_core_title(full_path.stem)
+        core_title = extract_core_title(full_path.stem, enable_t2s=enable_t2s)
         flags = _compute_entry_flags(full_path.name, encoding, has_err)
 
         slim = SlimEntry(
@@ -1294,7 +1380,7 @@ class NovelDedupService:
         )
         return slim, db_row
 
-    def _load_pure_text_on_demand(self, rel_path: str) -> str:
+    def _load_pure_text_on_demand(self, rel_path: str, enable_t2s: bool = True) -> str:
         try:
             full_path = self.resolve_scan_rel_path(rel_path)
             st = full_path.lstat()
@@ -1307,6 +1393,8 @@ class NovelDedupService:
         del raw
         cleaned = strip_discuz_and_noise(decoded)
         del decoded
+        if enable_t2s:
+            cleaned = normalize_trad_to_simp(cleaned)
         pure = NON_PURE_CHAR_RE.sub("", cleaned).lower()
         del cleaned
         return pure
@@ -1435,8 +1523,9 @@ class NovelDedupService:
         similarity_threshold: Optional[float] = None,
         min_effective_chars: Optional[int] = None,
         resume: bool = False,
+        enable_t2s: Optional[bool] = None,
     ) -> Tuple[bool, str]:
-        """启动扫描（resume=True 为断点续传模式，resume=False 为清空指纹库重新全量扫描）。"""
+        """启动扫描（resume=True 为断点续传模式，enable_t2s 控制是否开启离线繁简归一化查重）。"""
         if resume:
             self._ensure_groups_loaded()
 
@@ -1461,6 +1550,10 @@ class NovelDedupService:
                 if min_effective_chars is not None
                 else int(self._scan_state["params"].get("min_effective_chars", self.default_min_chars))
             )
+            prev_t2s = _parse_bool_flag(
+                self._scan_state["params"].get("enable_t2s"), self.default_enable_t2s
+            )
+            use_t2s = _parse_bool_flag(enable_t2s, prev_t2s)
 
             c_thresh = min(0.99, max(0.50, c_thresh))
             s_thresh = min(0.99, max(0.50, s_thresh))
@@ -1469,20 +1562,21 @@ class NovelDedupService:
             now_ts = time.time()
             now_iso = datetime.now().isoformat(timespec="seconds")
             prev_state = self._scan_state.get("state")
-            # 断点续扫且上次是未完成中断状态时，累加延续上次已耗时，否则从 0s 起算
+            # 若切换了简繁通配开关，则缓存指纹模式发生变化，耗时从 0 重新起算
+            same_t2s_mode = (use_t2s == prev_t2s)
             prev_elapsed = (
                 float(self._scan_state.get("elapsed_sec") or 0.0)
-                if (resume and prev_state in ("interrupted", "error"))
+                if (resume and same_t2s_mode and prev_state in ("interrupted", "error"))
                 else 0.0
             )
             scan_id = int(self._scan_state.get("scan_id") or 0) + 1
-            mode_str = "resume" if resume else "full"
+            mode_str = "resume" if (resume and same_t2s_mode) else "full"
 
             self._stop_requested = False
             self._stop_reason = ""
             self._base_elapsed_offset = prev_elapsed
             self._active_mono_start = time.monotonic()
-            if not resume:
+            if not (resume and same_t2s_mode):
                 self._groups = []
                 self._groups_loaded = True
             self._last_groups_access_mono = time.monotonic()
@@ -1491,15 +1585,15 @@ class NovelDedupService:
                 {
                     "version": APP_VERSION,
                     "state": "running",
-                    "state_label": "断点续扫运行中" if resume else "全量扫描运行中",
+                    "state_label": "断点续扫运行中" if mode_str == "resume" else "全量扫描运行中",
                     "scan_id": scan_id,
                     "scan_mode": mode_str,
-                    "is_partial": bool(resume and self._groups),
-                    "snapshot_seq": int(self._scan_state.get("snapshot_seq") or 0) if resume else 0,
+                    "is_partial": bool(mode_str == "resume" and self._groups),
+                    "snapshot_seq": int(self._scan_state.get("snapshot_seq") or 0) if mode_str == "resume" else 0,
                     "progress_pct": 0.0,
                     "phase": (
                         "正在校验目录与断点缓存清单…"
-                        if resume
+                        if mode_str == "resume"
                         else "正在清空旧缓存并遍历目录收集 .txt 文件…"
                     ),
                     "processed": 0,
@@ -1507,7 +1601,7 @@ class NovelDedupService:
                     "resumed_cached_files": 0,
                     "newly_hashed_files": 0,
                     "last_file": "",
-                    "last_phase": "目录与断点一致性校验" if resume else "目录遍历",
+                    "last_phase": "目录与断点一致性校验" if mode_str == "resume" else "目录遍历",
                     "started_at": now_ts,
                     "started_at_iso": now_iso,
                     "finished_at": None,
@@ -1522,10 +1616,11 @@ class NovelDedupService:
                         "similarity_threshold": round(s_thresh, 3),
                         "min_effective_chars": min_chars,
                         "max_file_mb": self.max_file_bytes // (1024 * 1024),
+                        "enable_t2s": use_t2s,
                     },
                 }
             )
-            if not resume:
+            if mode_str != "resume":
                 self._scan_state["summary"] = {
                     "total_txt_files": 0,
                     "total_txt_bytes": 0,
@@ -1540,20 +1635,22 @@ class NovelDedupService:
                     "removable_bytes": 0,
                 }
 
-        self._persist_snapshot(save_groups=not resume)
+        effective_resume = (mode_str == "resume")
+        self._persist_snapshot(save_groups=not effective_resume)
+        t2s_label = "开启" if use_t2s else "关闭"
         self._record_scan_history(
-            "SCAN_RESUMED" if resume else "SCAN_STARTED",
-            f"{'接着断点继续扫描' if resume else '启动重新全量扫描'} (包含度>={c_thresh:.0%}, 相似度>={s_thresh:.0%}, 最小字数={min_chars})",
+            "SCAN_RESUMED" if effective_resume else "SCAN_STARTED",
+            f"{'接着断点继续扫描' if effective_resume else '启动重新全量扫描'} (包含度>={c_thresh:.0%}, 相似度>={s_thresh:.0%}, 最小字数={min_chars}, 简繁通配={t2s_label})",
         )
 
         worker = threading.Thread(
             target=self._run_scan_blocking,
-            args=(scan_id, c_thresh, s_thresh, min_chars, resume),
+            args=(scan_id, c_thresh, s_thresh, min_chars, effective_resume, use_t2s),
             daemon=True,
             name=f"novel-scan-{scan_id}",
         )
         worker.start()
-        return True, ("已启动断点续扫" if resume else "已启动全量扫描")
+        return True, ("已启动断点续扫" if effective_resume else "已启动全量扫描")
 
     def run_scan_sync(
         self,
@@ -1561,12 +1658,14 @@ class NovelDedupService:
         similarity_threshold: Optional[float] = None,
         min_effective_chars: Optional[int] = None,
         resume: bool = False,
+        enable_t2s: Optional[bool] = None,
     ) -> Dict[str, Any]:
         ok, msg = self.start_scan_async(
             containment_threshold=containment_threshold,
             similarity_threshold=similarity_threshold,
             min_effective_chars=min_effective_chars,
             resume=resume,
+            enable_t2s=enable_t2s,
         )
         if not ok:
             raise RuntimeError(msg)
@@ -1694,6 +1793,7 @@ class NovelDedupService:
         similarity_threshold: float,
         min_effective_chars: int,
         resume: bool,
+        enable_t2s: bool = True,
     ) -> None:
         t0_mono = self._active_mono_start or time.monotonic()
 
@@ -1758,6 +1858,7 @@ class NovelDedupService:
                             containment_threshold=containment_threshold,
                             similarity_threshold=similarity_threshold,
                             min_effective_chars=min_effective_chars,
+                            enable_t2s=enable_t2s,
                         )
                     else:
                         partial_groups = self._build_incremental_exact_groups(
@@ -1834,9 +1935,13 @@ class NovelDedupService:
             release_idle_memory()
 
         try:
+            mode_reset = self.fp_store.ensure_t2s_mode(enable_t2s)
             if not resume:
                 self.fp_store.clear_all()
+                self.fp_store.ensure_t2s_mode(enable_t2s)
                 cached_stat_map: Dict[str, Tuple[int, int]] = {}
+            elif mode_reset:
+                cached_stat_map = {}
             else:
                 cached_stat_map = self.fp_store.load_stat_index()
 
@@ -1919,7 +2024,9 @@ class NovelDedupService:
                             sys.stdout.flush()
                         else:
                             try:
-                                slim_entry, db_row = self._compute_file_fingerprint(fpath, rel, st)
+                                slim_entry, db_row = self._compute_file_fingerprint(
+                                    fpath, rel, st, enable_t2s=enable_t2s
+                                )
                                 _register_slim_entry(slim_entry)
                                 sqlite_pending_rows.append(db_row)
                                 newly_hashed += 1
@@ -2041,6 +2148,7 @@ class NovelDedupService:
                 containment_threshold=containment_threshold,
                 similarity_threshold=similarity_threshold,
                 min_effective_chars=min_effective_chars,
+                enable_t2s=enable_t2s,
             )
 
             by_exact_hash.clear()
@@ -2130,6 +2238,7 @@ class NovelDedupService:
         containment_threshold: float,
         similarity_threshold: float,
         min_effective_chars: int,
+        enable_t2s: bool = True,
     ) -> Tuple[List[DuplicateGroup], int]:
         """
         面向 10 万+ 文件的单次高速全局聚类：
@@ -2216,7 +2325,7 @@ class NovelDedupService:
 
         @functools.lru_cache(maxsize=6)
         def cached_pure_text(rel: str) -> str:
-            return self._load_pure_text_on_demand(rel)
+            return self._load_pure_text_on_demand(rel, enable_t2s=enable_t2s)
 
         adj: Dict[int, Set[int]] = defaultdict(set)
         pair_scores: Dict[Tuple[int, int], Tuple[float, float]] = {}
@@ -2604,23 +2713,38 @@ class NovelDedupService:
         with self._lock:
             self._last_groups_access_mono = time.monotonic()
             candidates: List[DuplicateGroup] = self._groups
+            use_t2s_kw = _parse_bool_flag(
+                self._scan_state["params"].get("enable_t2s"), self.default_enable_t2s
+            )
+            kw_cmp = normalize_trad_to_simp(kw) if (kw and use_t2s_kw) else kw
 
             # 先做轻量候选集过滤，再对命中集执行排序键评估
-            if norm_type != "all" or min_sim_val is not None or kw:
+            if norm_type != "all" or min_sim_val is not None or kw_cmp:
                 filtered: List[DuplicateGroup] = []
                 for g in candidates:
                     if norm_type != "all" and g.group_type != norm_type:
                         continue
                     if min_sim_val is not None and g.max_similarity < min_sim_val:
                         continue
-                    if kw and not any(
-                        kw in f.filename.lower()
-                        or kw in f.rel_path.lower()
-                        or kw in f.head_preview.lower()
-                        or kw in f.tail_preview.lower()
-                        for f in g.files
-                    ):
-                        continue
+                    if kw_cmp:
+                        if use_t2s_kw:
+                            matched = any(
+                                kw_cmp in normalize_trad_to_simp(f.filename).lower()
+                                or kw_cmp in normalize_trad_to_simp(f.rel_path).lower()
+                                or kw_cmp in normalize_trad_to_simp(f.head_preview).lower()
+                                or kw_cmp in normalize_trad_to_simp(f.tail_preview).lower()
+                                for f in g.files
+                            )
+                        else:
+                            matched = any(
+                                kw_cmp in f.filename.lower()
+                                or kw_cmp in f.rel_path.lower()
+                                or kw_cmp in f.head_preview.lower()
+                                or kw_cmp in f.tail_preview.lower()
+                                for f in g.files
+                            )
+                        if not matched:
+                            continue
                     filtered.append(g)
                 candidates = filtered
 
@@ -3329,7 +3453,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <h1>NAS 小说查重与安全清理</h1>
             <span class="version-badge" id="appVersionBadge" title="当前服务端运行版本">v--</span>
           </div>
-          <p>10万+书库低内存引擎 · Discuz! 清洗 · 断点续传 · 零永久删除安全隔离</p>
+          <p>10万+书库低内存引擎 · 离线简繁通配 · Discuz! 清洗 · 断点续传 · 零永久删除安全隔离</p>
         </div>
       </div>
       <div class="dir-pills">
@@ -3354,6 +3478,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <label class="param-item" title="参与高相似/包含匹配的最低有效字数（低于此字数仅参与100%完全重复匹配）">
           最小匹配字数
           <input type="number" id="inpMinChars" min="20" max="2000" step="10" value="80" />
+        </label>
+        <label class="param-item" style="cursor:pointer;" title="开启后在提取指纹与比对前将繁体字/港台异体字离线归一化为简体（绝不修改原小说文件）">
+          <input type="checkbox" id="chkEnableT2S" checked style="width:auto;" />
+          简繁通配查重
         </label>
         <label class="param-item" style="cursor:pointer;">
           <input type="checkbox" id="chkShowPreview" checked onchange="renderGroups()" style="width:auto;" />
@@ -3575,6 +3703,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       document.getElementById('inpContain').value = Math.round(cfg.default_containment * 100);
       document.getElementById('inpSim').value = Math.round(cfg.default_similarity * 100);
       document.getElementById('inpMinChars').value = cfg.default_min_chars;
+      document.getElementById('chkEnableT2S').checked = cfg.default_enable_t2s !== false;
     }
 
     // ---------- 扫描真实计时与状态轮询 ----------
@@ -3612,6 +3741,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const contain = Number(document.getElementById('inpContain').value || 80) / 100;
       const sim = Number(document.getElementById('inpSim').value || 75) / 100;
       const minChars = Number(document.getElementById('inpMinChars').value || 80);
+      const enableT2S = document.getElementById('chkEnableT2S').checked;
 
       document.getElementById('btnStartScan').disabled = true;
       document.getElementById('btnResumeScan').disabled = true;
@@ -3622,7 +3752,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
           resume: Boolean(isResume),
           containment_threshold: contain,
           similarity_threshold: sim,
-          min_effective_chars: minChars
+          min_effective_chars: minChars,
+          enable_t2s: enableT2S
         })
       });
       const data = await res.json();
@@ -4366,6 +4497,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
         if (st.params.min_effective_chars) {
           document.getElementById('inpMinChars').value = st.params.min_effective_chars;
         }
+        if (st.params.enable_t2s !== undefined) {
+          document.getElementById('chkEnableT2S').checked = Boolean(st.params.enable_t2s);
+        }
       }
 
       renderStatus(st);
@@ -4464,6 +4598,7 @@ class DedupHTTPHandler(BaseHTTPRequestHandler):
                         "default_containment": self.service.default_containment,
                         "default_similarity": self.service.default_similarity,
                         "default_min_chars": self.service.default_min_chars,
+                        "default_enable_t2s": self.service.default_enable_t2s,
                         "idle_cache_ttl_sec": self.service.idle_cache_ttl_sec,
                         "rss_mb": get_process_rss_mb(),
                     }
@@ -4529,6 +4664,7 @@ class DedupHTTPHandler(BaseHTTPRequestHandler):
                     similarity_threshold=payload.get("similarity_threshold"),
                     min_effective_chars=payload.get("min_effective_chars"),
                     resume=bool(payload.get("resume", False)),
+                    enable_t2s=payload.get("enable_t2s"),
                 )
                 if not ok:
                     self._send_json({"error": msg}, HTTPStatus.CONFLICT)
@@ -4672,6 +4808,19 @@ def parse_args() -> argparse.Namespace:
         default=int(os.environ.get("IDLE_CACHE_TTL_SEC", str(DEFAULT_IDLE_CACHE_TTL_SEC))),
         help=f"无任务空闲达到该秒数后自动卸载内存分组快照归还物理内存，0 为不自动卸载 (默认 {DEFAULT_IDLE_CACHE_TTL_SEC})",
     )
+    parser.add_argument(
+        "--enable-t2s",
+        dest="enable_t2s",
+        action="store_true",
+        default=DEFAULT_ENABLE_T2S,
+        help="开启离线简繁通配归一化查重 (默认开启，也可由环境变量 ENABLE_TRAD_TO_SIMP=0/1 控制)",
+    )
+    parser.add_argument(
+        "--disable-t2s",
+        dest="enable_t2s",
+        action="store_false",
+        help="关闭离线简繁通配归一化查重，将简繁体视作不同字符集比对",
+    )
     return parser.parse_args()
 
 
@@ -4697,6 +4846,7 @@ def main() -> None:
         max_file_mb=args.max_file_mb,
         state_dir=state_dir,
         idle_cache_ttl_sec=args.idle_cache_ttl,
+        default_enable_t2s=args.enable_t2s,
     )
 
     server = create_http_server(args.host, args.port, service)
@@ -4721,6 +4871,7 @@ def main() -> None:
         f" 待扫描目录   : {service.scan_dir}\n"
         f" 隔离回收目录 : {service.quarantine_dir}\n"
         f" 状态与断点库 : {service.state_dir}\n"
+        f" 离线简繁通配 : {'默认开启' if service.default_enable_t2s else '默认关闭'}\n"
         f"============================================================\n"
     )
     sys.stdout.flush()
