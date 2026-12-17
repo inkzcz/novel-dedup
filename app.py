@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 """
-NAS TXT 小说查重与安全清理服务 (Novel Duplicate Finder) v1.3.0
+NAS TXT 小说查重与安全清理服务 (Novel Duplicate Finder) v1.4.0
 
 核心特性（纯 Python 3.11+ 标准库，零爬虫/视频/第三方依赖）：
-1. 10万+ 大规模书库高性能与低内存引擎：
+1. 10万+ 大规模书库高性能与极低空闲内存引擎：
    - 跨进程确定性 64-bit BLAKE2b 内容定义切块指纹 + C 原生紧凑 array('Q') 存储；
-   - 极简驻留内存模型 SlimEntry（预览文本与探针不驻留内存，重复哈希副本零块数组开销，单唯一代表块上限封顶）；
-   - SQLite 批量事务持久化指纹缓存（每 500 文件或 15s 批量提交，严禁逐文件写盘/fsync）；
-   - 扫描期 O(1) 增量精确去重桶 + 宽间隔阶段快照，彻底消除周期性全量模糊重聚类的“滚雪球”降速；全局倒排封顶高频停用块。
-2. 断点续传与异常/重启恢复：
-   - 支持中断或容器重启后选择“接着断点继续扫描”（校验 size + mtime_ns 秒级跳过未变更已扫文件，自动剔除已移走/删除文件，补扫剩余及新增修改文件）或“重新全量扫描”；
-   - 原子 JSON 状态与分组快照落盘，异常/手动停止/容器重启自动收敛为“已中断/未完成”并完整保留已有分组结果与运行记录。
-3. 批量安全隔离实时进度条 + 审计日志 + 一键无损还原：
-   - 异步后台批量移动至隔离回收目录（保留原相对路径 + 防重名时间戳），WebUI 实时展示移动进度条与六十进制真实计时，绝不执行永久删除。
-4. 动态版本号回显：统一后端版本号（支持 APP_VERSION 环境变量覆盖），WebUI 顶部直观展示。
+   - 冷启动按需延迟加载分组快照 + 空闲 TTL 自动卸载缓存 + Linux glibc malloc_trim(0) 主动归还物理页，大幅消除任务后 ~300MB 闲置驻留；
+   - GroupFileView / DuplicateGroup 全量启用 __slots__ 与零深拷贝 to_dict() 序列化，SQLite 禁用 mmap、限制页缓存并在任务后自动截断 WAL；
+   - SQLite 批量事务持久化指纹缓存（每 500 文件或 15s 批量提交，严禁逐文件写盘/fsync）。
+2. 多维排序与按相似度确定性排序：
+   - 支持按相似度升降序（默认降序）及确定性多级 tie-breaker（组类型 -> 可释放字节 -> 最大字数 -> 文件数 -> 基准路径字典序），支持候选集预过滤且完全向后兼容。
+3. 断点续传与异常/重启恢复：
+   - 支持中断或容器重启后选择“接着断点继续扫描”或“重新全量扫描”，原子 JSON 落盘保留阶段成果。
+4. 批量安全隔离实时进度条 + 审计日志 + 一键无损还原 + 动态版本号回显。
 """
 
 from __future__ import annotations
 
 import argparse
 import array
+import ctypes
 import functools
 import gc
 import hashlib
@@ -35,7 +35,7 @@ import threading
 import time
 import traceback
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,12 +44,16 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 
-APP_VERSION = os.environ.get("APP_VERSION", "1.3.0").strip() or "1.3.0"
+APP_VERSION = os.environ.get("APP_VERSION", "1.4.0").strip() or "1.4.0"
 
 # ==================== 全局性能与内存保护常量 ====================
 
 # 单文件体积保护上限（默认 50MB ≈ 1700 万汉字，防止误扫入百兆日志/转储 .txt 撑爆内存）
 DEFAULT_MAX_FILE_MB = 50
+# 空闲状态自动卸载内存分组快照的默认超时秒数（默认 600s = 10 分钟，设为 0 可禁用卸载；卸载后磁盘快照完整保留，下次访问自动透明重载）
+DEFAULT_IDLE_CACHE_TTL_SEC = 600
+# 首尾摘要预览单段最大字符数（适度精简减少数万重复项时的字符串常驻体积）
+PREVIEW_EXCERPT_LIMIT = 150
 # 单唯一代表文本在内存中保留的最大切块哈希数（1024 * 8B = 8KB 封顶，均值 ~2.2KB，10 万书库亦轻巧平稳）
 MAX_CHUNKS_PER_FILE = 1024
 # SQLite 指纹库批量事务提交阈值（严禁逐文件 commit/fsync）
@@ -121,6 +125,55 @@ def _safe_format_mtime(mtime: float) -> str:
         return datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
     except (OSError, OverflowError, ValueError):
         return "未知时间"
+
+
+# Linux glibc malloc_trim 句柄缓存（用于在 gc.collect 后将空闲堆页主动归还操作系统，解决无任务时 RSS 居高不下问题）
+_LIBC_MALLOC_TRIM: Any = None
+_LIBC_CHECKED: bool = False
+
+
+def release_idle_memory() -> bool:
+    """
+    主动执行垃圾回收并尝试调用 Linux glibc malloc_trim(0) 将已释放的堆内存页归还内核。
+    返回: 是否成功调用了底层 malloc_trim。
+    """
+    global _LIBC_MALLOC_TRIM, _LIBC_CHECKED
+    gc.collect()
+    if not _LIBC_CHECKED:
+        _LIBC_CHECKED = True
+        if sys.platform.startswith("linux"):
+            try:
+                libc = ctypes.CDLL("libc.so.6")
+                trim_fn = getattr(libc, "malloc_trim", None)
+                if trim_fn is not None:
+                    trim_fn.argtypes = [ctypes.c_size_t]
+                    trim_fn.restype = ctypes.c_int
+                    _LIBC_MALLOC_TRIM = trim_fn
+            except Exception:
+                _LIBC_MALLOC_TRIM = None
+
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def get_process_rss_mb() -> float:
+    """读取当前进程常驻物理内存 RSS (MB)，用于容器健康检查与内存减负效果观测。"""
+    if sys.platform.startswith("linux"):
+        try:
+            status_text = Path("/proc/self/status").read_text(encoding="utf-8")
+            for line in status_text.splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(int(parts[1]) / 1024.0, 2)
+        except Exception:
+            pass
+    return 0.0
 
 
 # ==================== 2. 中文小说与 Discuz! 文本清洗及确定性指纹 ====================
@@ -380,9 +433,9 @@ class SlimEntry:
     chunk_hashes: array.array
 
 
-@dataclass
+@dataclass(slots=True)
 class GroupFileView:
-    """前端展示的组内单文件视图模型。"""
+    """前端展示的组内单文件视图模型（启用 slots 消除数万对象 __dict__ 内存开销）。"""
     rel_path: str
     filename: str
     size_bytes: int
@@ -400,10 +453,30 @@ class GroupFileView:
     head_preview: str
     tail_preview: str
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "rel_path": self.rel_path,
+            "filename": self.filename,
+            "size_bytes": self.size_bytes,
+            "mtime_str": self.mtime_str,
+            "encoding": self.encoding,
+            "has_decode_error": self.has_decode_error,
+            "effective_chars": self.effective_chars,
+            "exact_hash_short": self.exact_hash_short,
+            "is_recommended_keep": self.is_recommended_keep,
+            "relation_type": self.relation_type,
+            "relation_label": self.relation_label,
+            "similarity": self.similarity,
+            "containment": self.containment,
+            "char_diff": self.char_diff,
+            "head_preview": self.head_preview,
+            "tail_preview": self.tail_preview,
+        }
 
-@dataclass
+
+@dataclass(slots=True)
 class DuplicateGroup:
-    """单个重复文件组（完全重复组 或 高相似/包含组）。"""
+    """单个重复文件组（启用 slots + 零深拷贝 to_dict，替代高内存开销的 dataclasses.asdict）。"""
     group_id: int
     group_type: str  # "exact" | "similar"
     group_type_label: str
@@ -413,6 +486,19 @@ class DuplicateGroup:
     removable_bytes: int
     max_similarity: float
     files: List[GroupFileView]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "group_id": self.group_id,
+            "group_type": self.group_type,
+            "group_type_label": self.group_type_label,
+            "keep_rel_path": self.keep_rel_path,
+            "max_effective_chars": self.max_effective_chars,
+            "removable_count": self.removable_count,
+            "removable_bytes": self.removable_bytes,
+            "max_similarity": self.max_similarity,
+            "files": [f.to_dict() for f in self.files],
+        }
 
 
 class FingerprintStore:
@@ -434,7 +520,24 @@ class FingerprintStore:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA temp_store=MEMORY;")
+        # 限制单连接页缓存为 2MB 并禁用 mmap，防止百兆级 SQLite 指纹库映射进进程常驻 RSS
+        conn.execute("PRAGMA cache_size=-2000;")
+        conn.execute("PRAGMA mmap_size=0;")
         return conn
+
+    def checkpoint_wal(self) -> None:
+        """在扫描或清理任务结束后主动合并截断 WAL 日志，释放容器页缓存与磁盘占用。"""
+        if not self.db_path.exists():
+            return
+        with self._db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.commit()
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
 
     def _init_db(self) -> None:
         with self._db_lock:
@@ -626,6 +729,7 @@ class NovelDedupService:
         default_min_chars: int = 80,
         max_file_mb: int = DEFAULT_MAX_FILE_MB,
         state_dir: Optional[Path] = None,
+        idle_cache_ttl_sec: int = DEFAULT_IDLE_CACHE_TTL_SEC,
     ) -> None:
         self.scan_dir = scan_dir.resolve()
         self.quarantine_dir = quarantine_dir.resolve()
@@ -640,6 +744,7 @@ class NovelDedupService:
         self.default_similarity = default_similarity
         self.default_min_chars = default_min_chars
         self.max_file_bytes = max(1, int(max_file_mb)) * 1024 * 1024
+        self.idle_cache_ttl_sec = max(0, int(idle_cache_ttl_sec))
 
         self._lock = threading.RLock()
         self._persist_lock = threading.Lock()
@@ -650,6 +755,11 @@ class NovelDedupService:
         self._is_flushing_final: bool = False
         self._stop_requested: bool = False
         self._stop_reason: str = ""
+
+        # 分组快照按需延迟加载与空闲卸载控制（避免无任务冷启动或长时间闲置时数万组摘要长驻内存）
+        self._groups: List[DuplicateGroup] = []
+        self._groups_loaded: bool = False
+        self._last_groups_access_mono: float = time.monotonic()
 
         self._scan_state: Dict[str, Any] = {
             "version": APP_VERSION,
@@ -698,7 +808,6 @@ class NovelDedupService:
                 "removable_bytes": 0,
             },
         }
-        self._groups: List[DuplicateGroup] = []
 
         # 安全隔离回收进度状态（支持批量移动实时进度条与六十进制真实耗时）
         self._cleanup_mono_start: Optional[float] = None
@@ -809,7 +918,7 @@ class NovelDedupService:
         return restored
 
     def _persist_snapshot(self, save_groups: bool = False) -> None:
-        """原子落盘当前扫描状态（及可选的阶段性/最终分组快照，分组文件采用紧凑 JSON 提升大结果集吞吐）。"""
+        """原子落盘当前扫描状态（及可选的阶段性/最终分组快照，使用零深拷贝 to_dict 与紧凑 JSON 降低内存尖峰）。"""
         with self._lock:
             self._scan_state["version"] = APP_VERSION
             state_copy = json.loads(json.dumps(self._scan_state, ensure_ascii=False))
@@ -831,7 +940,7 @@ class NovelDedupService:
                     "total": int(state_copy.get("total", 0)),
                     "progress_pct": float(state_copy.get("progress_pct", 0.0)),
                     "groups_count": len(self._groups),
-                    "groups": [asdict(g) for g in self._groups],
+                    "groups": [g.to_dict() for g in self._groups],
                 }
 
         try:
@@ -843,6 +952,74 @@ class NovelDedupService:
         except OSError as exc:
             sys.stderr.write(f"[WARN] 状态快照写入磁盘失败: {exc}\n")
             sys.stderr.flush()
+        finally:
+            groups_payload = None
+
+    def _ensure_groups_loaded(self) -> None:
+        """按需延迟加载磁盘上的分组结果快照；加载完立即释放临时 JSON 解析树。"""
+        with self._lock:
+            self._last_groups_access_mono = time.monotonic()
+            if self._groups_loaded:
+                return
+
+        loaded_groups: List[DuplicateGroup] = []
+        if self.groups_file.exists():
+            try:
+                with self._persist_lock:
+                    raw_text = self.groups_file.read_text(encoding="utf-8")
+                raw_g = json.loads(raw_text)
+                del raw_text
+                if isinstance(raw_g, dict):
+                    raw_list = raw_g.get("groups") or []
+                    loaded_groups = self._deserialize_groups(raw_list)
+                    del raw_list
+                del raw_g
+            except Exception as exc:
+                sys.stderr.write(f"[WARN] 按需加载分组快照失败: {exc}\n")
+
+        with self._lock:
+            if not self._groups_loaded:
+                self._groups = loaded_groups
+                self._groups_loaded = True
+                self._last_groups_access_mono = time.monotonic()
+        release_idle_memory()
+
+    def maybe_evict_idle_cache(self, force: bool = False) -> bool:
+        """
+        空闲内存减负回收：
+        当无扫描或隔离任务运行，且内存中的分组列表超过 idle_cache_ttl_sec 未被访问（或 force=True），
+        且磁盘快照已安全落盘时，主动卸载内存中的 self._groups 并调用 malloc_trim 归还物理内存页。
+        下次访问 /api/scan/results 时会自动透明重载，不影响任何功能。
+        """
+        evicted = False
+        with self._lock:
+            if (
+                self._scan_state["state"] == "running"
+                or self._cleanup_state["state"] == "running"
+                or self._is_flushing_final
+            ):
+                return False
+            if not self._groups_loaded:
+                return False
+            if not force:
+                if self.idle_cache_ttl_sec <= 0:
+                    return False
+                if (time.monotonic() - self._last_groups_access_mono) < self.idle_cache_ttl_sec:
+                    return False
+            if self._groups and not self.groups_file.exists():
+                # 安全兜底：仅在磁盘快照已存在时卸载内存副本
+                return False
+            self._groups = []
+            self._groups_loaded = False
+            evicted = True
+
+        if evicted:
+            release_idle_memory()
+        return evicted
+
+    def is_groups_cached_in_ram(self) -> bool:
+        with self._lock:
+            return self._groups_loaded
 
     def _record_scan_history(
         self, event: str, message: str, extra: Optional[Dict[str, Any]] = None
@@ -850,7 +1027,11 @@ class NovelDedupService:
         now_iso = datetime.now().isoformat(timespec="seconds")
         with self._lock:
             st = dict(self._scan_state)
-            groups_cnt = len(self._groups)
+            groups_cnt = (
+                len(self._groups)
+                if self._groups_loaded
+                else int(st.get("summary", {}).get("total_groups") or 0)
+            )
 
         elapsed_sec = float(st.get("elapsed_sec") or 0.0)
         elapsed_disp = format_duration_sec(elapsed_sec)
@@ -895,23 +1076,17 @@ class NovelDedupService:
             sys.stderr.flush()
 
     def _load_persisted_state(self) -> None:
-        loaded_groups: List[DuplicateGroup] = []
-        groups_meta: Dict[str, Any] = {}
-        if self.groups_file.exists():
-            try:
-                raw_g = json.loads(self.groups_file.read_text(encoding="utf-8"))
-                if isinstance(raw_g, dict):
-                    groups_meta = raw_g
-                    loaded_groups = self._deserialize_groups(raw_g.get("groups") or [])
-            except Exception as exc:
-                sys.stderr.write(f"[WARN] 读取分组快照文件失败，已忽略损坏快照: {exc}\n")
-
+        """
+        冷启动轻量状态恢复：
+        默认仅读取 ~1KB 的 scan_state.json，不把可能数十 MB 的 scan_groups_snapshot.json 提前塞进内存，
+        使容器启动后无任务时的冷启动基线内存稳定维持在 ~25MB 左右；分组数据待访问接口时按需延迟加载。
+        """
         cached_fp_count = self.fp_store.count_cached()
 
         if not self.state_file.exists():
             with self._lock:
-                if loaded_groups:
-                    self._groups = loaded_groups
+                self._groups = []
+                self._groups_loaded = not self.groups_file.exists()
                 self._scan_state["can_resume"] = cached_fp_count > 0
             return
 
@@ -926,8 +1101,33 @@ class NovelDedupService:
         was_running = saved_state.get("state") == "running"
         now_iso = datetime.now().isoformat(timespec="seconds")
 
+        # 仅当检测到上次异常停在 running 时，临时解析一次分组快照核准 summary 统计，随后立即卸载释放内存
+        recovered_groups_cnt = 0
+        recovered_snap_seq = 0
+        exact_cnt: Optional[int] = None
+        sim_cnt: Optional[int] = None
+        rem_files: Optional[int] = None
+        rem_bytes: Optional[int] = None
+
+        if was_running and self.groups_file.exists():
+            try:
+                raw_g = json.loads(self.groups_file.read_text(encoding="utf-8"))
+                if isinstance(raw_g, dict):
+                    recovered_snap_seq = int(raw_g.get("snapshot_seq") or 0)
+                    tmp_groups = self._deserialize_groups(raw_g.get("groups") or [])
+                    recovered_groups_cnt = len(tmp_groups)
+                    exact_cnt = sum(1 for g in tmp_groups if g.group_type == "exact")
+                    sim_cnt = sum(1 for g in tmp_groups if g.group_type == "similar")
+                    rem_files = sum(g.removable_count for g in tmp_groups)
+                    rem_bytes = sum(g.removable_bytes for g in tmp_groups)
+                    del tmp_groups
+                del raw_g
+            except Exception as exc:
+                sys.stderr.write(f"[WARN] 启动核对分组快照失败: {exc}\n")
+
         with self._lock:
-            self._groups = loaded_groups
+            self._groups = []
+            self._groups_loaded = not self.groups_file.exists()
             for k, v in saved_state.items():
                 if k == "summary" and isinstance(v, dict):
                     self._scan_state["summary"].update(v)
@@ -937,17 +1137,22 @@ class NovelDedupService:
                     self._scan_state[k] = v
 
             self._scan_state["version"] = APP_VERSION
-            summary = self._scan_state["summary"]
-            summary["exact_groups"] = sum(1 for g in loaded_groups if g.group_type == "exact")
-            summary["similar_groups"] = sum(1 for g in loaded_groups if g.group_type == "similar")
-            summary["total_groups"] = len(loaded_groups)
-            summary["removable_files"] = sum(g.removable_count for g in loaded_groups)
-            summary["removable_bytes"] = sum(g.removable_bytes for g in loaded_groups)
-
             elapsed_sec = float(self._scan_state.get("elapsed_sec") or 0.0)
             self._scan_state["elapsed_display"] = format_duration_sec(elapsed_sec)
 
             if was_running:
+                if exact_cnt is not None:
+                    summary = self._scan_state["summary"]
+                    summary["exact_groups"] = exact_cnt
+                    summary["similar_groups"] = sim_cnt or 0
+                    summary["total_groups"] = recovered_groups_cnt
+                    summary["removable_files"] = rem_files or 0
+                    summary["removable_bytes"] = rem_bytes or 0
+                else:
+                    recovered_groups_cnt = int(
+                        self._scan_state["summary"].get("total_groups") or 0
+                    )
+
                 proc = int(self._scan_state.get("processed") or 0)
                 tot = int(self._scan_state.get("total") or 0)
                 pct = float(self._scan_state.get("progress_pct") or 0.0)
@@ -968,12 +1173,12 @@ class NovelDedupService:
                         "interrupt_reason": reason,
                         "phase": (
                             f"上次扫描已中断/未完成（停留在 {proc}/{tot} · {pct:.1f}%，"
-                            f"已恢复 {len(loaded_groups)} 组阶段性结果，支持断点续扫）"
+                            f"已恢复 {recovered_groups_cnt} 组阶段性结果，支持断点续扫）"
                         ),
                     }
                 )
-                if groups_meta.get("snapshot_seq") and not self._scan_state.get("snapshot_seq"):
-                    self._scan_state["snapshot_seq"] = int(groups_meta["snapshot_seq"])
+                if recovered_snap_seq and not self._scan_state.get("snapshot_seq"):
+                    self._scan_state["snapshot_seq"] = recovered_snap_seq
 
             cur_state = self._scan_state.get("state")
             self._scan_state["can_resume"] = bool(
@@ -984,8 +1189,9 @@ class NovelDedupService:
             self._persist_snapshot(save_groups=False)
             self._record_scan_history(
                 "STARTUP_RECOVERED_INTERRUPTED",
-                f"服务启动自动收敛未完成扫描，已缓存指纹 {cached_fp_count} 条，恢复 {len(loaded_groups)} 组阶段性结果",
+                f"服务启动自动收敛未完成扫描，已缓存指纹 {cached_fp_count} 条，恢复 {recovered_groups_cnt} 组阶段性结果",
             )
+        release_idle_memory()
 
     def request_stop(self, reason: str = "用户手动停止扫描") -> Tuple[bool, str]:
         with self._lock:
@@ -1035,7 +1241,9 @@ class NovelDedupService:
         cleaned = strip_discuz_and_noise(decoded)
         del decoded
 
-        head_preview, tail_preview = make_readable_excerpt(cleaned, limit=200)
+        head_preview, tail_preview = make_readable_excerpt(
+            cleaned, limit=PREVIEW_EXCERPT_LIMIT
+        )
         compact = ALL_WHITESPACE_RE.sub("", cleaned)
         del cleaned
 
@@ -1229,6 +1437,9 @@ class NovelDedupService:
         resume: bool = False,
     ) -> Tuple[bool, str]:
         """启动扫描（resume=True 为断点续传模式，resume=False 为清空指纹库重新全量扫描）。"""
+        if resume:
+            self._ensure_groups_loaded()
+
         with self._lock:
             if self._scan_state["state"] == "running":
                 return False, "扫描任务正在进行中，请稍候"
@@ -1273,6 +1484,8 @@ class NovelDedupService:
             self._active_mono_start = time.monotonic()
             if not resume:
                 self._groups = []
+                self._groups_loaded = True
+            self._last_groups_access_mono = time.monotonic()
 
             self._scan_state.update(
                 {
@@ -1554,6 +1767,8 @@ class NovelDedupService:
                     with self._lock:
                         if partial_groups or not self._groups:
                             self._groups = partial_groups
+                        self._groups_loaded = True
+                        self._last_groups_access_mono = time.monotonic()
                         self._scan_state["snapshot_seq"] = int(self._scan_state.get("snapshot_seq") or 0) + 1
                         self._update_summary_locked(
                             self._groups,
@@ -1615,7 +1830,8 @@ class NovelDedupService:
                 with self._lock:
                     self._is_flushing_final = False
             by_exact_hash.clear()
-            gc.collect()
+            self.fp_store.checkpoint_wal()
+            release_idle_memory()
 
         try:
             if not resume:
@@ -1766,6 +1982,8 @@ class NovelDedupService:
                         )
                         with self._lock:
                             self._groups = stage_groups
+                            self._groups_loaded = True
+                            self._last_groups_access_mono = time.monotonic()
                             self._scan_state["is_partial"] = True
                             self._scan_state["can_resume"] = True
                             self._scan_state["snapshot_seq"] = int(self._scan_state.get("snapshot_seq") or 0) + 1
@@ -1851,6 +2069,8 @@ class NovelDedupService:
                 self._is_flushing_final = True
                 self._active_mono_start = None
                 self._groups = groups
+                self._groups_loaded = True
+                self._last_groups_access_mono = time.monotonic()
                 self._update_summary_locked(
                     groups,
                     scanned_valid_count,
@@ -1892,6 +2112,8 @@ class NovelDedupService:
             finally:
                 with self._lock:
                     self._is_flushing_final = False
+            self.fp_store.checkpoint_wal()
+            release_idle_memory()
         except Exception as exc:
             traceback.print_exc()
             err_summary = f"{type(exc).__name__}: {exc}"
@@ -2106,13 +2328,14 @@ class NovelDedupService:
             )
             built_groups.append(group)
 
+        # 初始基准排序：完全重复组优先 -> 可释放空间降序 -> 最大有效字数降序 -> 基准路径字典序（全序无抖动）
         built_groups.sort(
             key=lambda g: (
-                1 if g.group_type == "exact" else 0,
-                g.removable_bytes,
-                g.max_effective_chars,
-            ),
-            reverse=True,
+                0 if g.group_type == "exact" else 1,
+                -g.removable_bytes,
+                -g.max_effective_chars,
+                g.keep_rel_path,
+            )
         )
         for idx, grp in enumerate(built_groups, start=1):
             grp.group_id = idx
@@ -2216,6 +2439,20 @@ class NovelDedupService:
                 )
             )
 
+        # 组内非保留项按相似度/包含度降序 -> 有效字数降序 -> 体积降序 -> 相对路径升序做确定性排序
+        if len(file_views) > 2:
+            keeper_view = file_views[0]
+            dup_views = file_views[1:]
+            dup_views.sort(
+                key=lambda fv: (
+                    -round(max(fv.similarity, fv.containment), 4),
+                    -fv.effective_chars,
+                    -fv.size_bytes,
+                    fv.rel_path,
+                )
+            )
+            file_views = [keeper_view] + dup_views
+
         return DuplicateGroup(
             group_id=group_id,
             group_type=group_type,
@@ -2256,11 +2493,148 @@ class NovelDedupService:
                 cst["elapsed_display"] = format_duration_sec(float(cst.get("elapsed_sec") or 0.0))
             return cst
 
-    def get_results(self) -> Dict[str, Any]:
+    @staticmethod
+    def sort_duplicate_groups(
+        groups: Iterable[DuplicateGroup],
+        sort_by: str = "default",
+        order: str = "desc",
+    ) -> List[DuplicateGroup]:
+        """
+        对重复组列表执行确定性排序（全序无抖动）：
+
+        支持的 sort_by 参数：
+        - "default" (默认，向后兼容): 完全重复组优先 -> 可释放空间 -> 最大有效字数
+        - "similarity": 按组最高相似度/包含度 (max_similarity) 排序（默认 desc 高相似度在前）
+        - "bytes" / "removable_bytes": 按可释放空间字节数排序
+        - "chars" / "max_effective_chars": 按组内最大有效字数排序
+        - "count" / "file_count": 按组内文件数量排序
+
+        支持的 order 参数：
+        - "desc" (默认): 主排序指标从高到低
+        - "asc": 主排序指标从低到高
+
+        同分确定性 Tie-Breaker 规则（主排序指标相同时固定按以下优先级打破平局，确保跨进程/跨平台零顺序抖动）：
+        1. 组类型优先级：完全重复组 ("exact") 优先于 高相似/包含组 ("similar")；
+        2. 可释放空间更大者优先 (-removable_bytes)；
+        3. 小说最大有效字数更多者优先 (-max_effective_chars)；
+        4. 组内重复文件数更多者优先 (-len(files))；
+        5. 推荐保留基准文件的相对路径字典序升序 (keep_rel_path，全局唯一)。
+        """
+        norm_sort = (sort_by or "default").strip().lower()
+        norm_order = (order or "desc").strip().lower()
+
+        valid_sorts = {
+            "default",
+            "similarity",
+            "bytes",
+            "removable_bytes",
+            "chars",
+            "max_effective_chars",
+            "count",
+            "file_count",
+        }
+        if norm_sort not in valid_sorts:
+            raise ValueError(
+                f"不支持的 sort_by 参数 '{sort_by}'，可选值: default, similarity, bytes, chars, count"
+            )
+        if norm_order not in ("desc", "asc"):
+            raise ValueError(f"不支持的 order 参数 '{order}'，可选值: desc, asc")
+
+        sign = -1 if norm_order == "desc" else 1
+
+        def _tie_tail(g: DuplicateGroup) -> Tuple[int, int, int, int, str]:
+            return (
+                0 if g.group_type == "exact" else 1,
+                -g.removable_bytes,
+                -g.max_effective_chars,
+                -len(g.files),
+                g.keep_rel_path,
+            )
+
+        if norm_sort == "default":
+            def _key(g: DuplicateGroup) -> Tuple[Any, ...]:
+                exact_rank = 1 if g.group_type == "exact" else 0
+                return (
+                    sign * exact_rank,
+                    sign * g.removable_bytes,
+                    sign * g.max_effective_chars,
+                    g.keep_rel_path,
+                )
+        elif norm_sort == "similarity":
+            def _key(g: DuplicateGroup) -> Tuple[Any, ...]:
+                return (sign * round(g.max_similarity, 6),) + _tie_tail(g)
+        elif norm_sort in ("bytes", "removable_bytes"):
+            def _key(g: DuplicateGroup) -> Tuple[Any, ...]:
+                return (sign * g.removable_bytes, -round(g.max_similarity, 6)) + _tie_tail(g)
+        elif norm_sort in ("chars", "max_effective_chars"):
+            def _key(g: DuplicateGroup) -> Tuple[Any, ...]:
+                return (sign * g.max_effective_chars, -round(g.max_similarity, 6)) + _tie_tail(g)
+        else:  # count / file_count
+            def _key(g: DuplicateGroup) -> Tuple[Any, ...]:
+                return (sign * len(g.files), -round(g.max_similarity, 6)) + _tie_tail(g)
+
+        return sorted(groups, key=_key)
+
+    def get_results(
+        self,
+        sort_by: str = "default",
+        order: str = "desc",
+        group_type: str = "all",
+        min_similarity: Optional[float] = None,
+        query: str = "",
+    ) -> Dict[str, Any]:
+        """
+        查询当前重复组结果（支持候选集过滤后再按相似度等维度确定性排序）：
+        - 未传任何新参数时保持原有默认顺序与返回结构 {"status": ..., "groups": [...]} 100% 向后兼容；
+        - 若内存缓存曾因长时间空闲被自动卸载，首次调用时自动从持久化快照透明加载。
+        """
+        norm_type = (group_type or "all").strip().lower()
+        if norm_type not in ("all", "exact", "similar"):
+            raise ValueError(f"不支持的 group_type 参数 '{group_type}'，可选值: all, exact, similar")
+
+        min_sim_val: Optional[float] = None
+        if min_similarity is not None:
+            min_sim_val = float(min_similarity)
+            if min_sim_val < 0.0 or min_sim_val > 1.0:
+                raise ValueError("min_similarity 必须在 0.0 到 1.0 之间")
+
+        kw = (query or "").strip().lower()
+
+        self._ensure_groups_loaded()
         with self._lock:
+            self._last_groups_access_mono = time.monotonic()
+            candidates: List[DuplicateGroup] = self._groups
+
+            # 先做轻量候选集过滤，再对命中集执行排序键评估
+            if norm_type != "all" or min_sim_val is not None or kw:
+                filtered: List[DuplicateGroup] = []
+                for g in candidates:
+                    if norm_type != "all" and g.group_type != norm_type:
+                        continue
+                    if min_sim_val is not None and g.max_similarity < min_sim_val:
+                        continue
+                    if kw and not any(
+                        kw in f.filename.lower()
+                        or kw in f.rel_path.lower()
+                        or kw in f.head_preview.lower()
+                        or kw in f.tail_preview.lower()
+                        for f in g.files
+                    ):
+                        continue
+                    filtered.append(g)
+                candidates = filtered
+
+            # 未传自定义排序且为默认降序时直接复用已排好的基准列表，省去重复排序开销
+            if (sort_by or "default").strip().lower() == "default" and (order or "desc").strip().lower() == "desc":
+                ordered_groups = candidates
+            else:
+                ordered_groups = self.sort_duplicate_groups(
+                    candidates, sort_by=sort_by, order=order
+                )
+
             return {
                 "status": self.get_status(),
-                "groups": [asdict(g) for g in self._groups],
+                "groups": [g.to_dict() for g in ordered_groups],
             }
 
     def get_file_comparison(self, left_rel: str, right_rel: str) -> Dict[str, Any]:
@@ -2377,6 +2751,7 @@ class NovelDedupService:
     def _run_cleanup_blocking(self, batch_id: str, unique_rels: List[str]) -> None:
         t0_mono = self._cleanup_mono_start or time.monotonic()
         total = len(unique_rels)
+        self._ensure_groups_loaded()
 
         file_context: Dict[str, Dict[str, Any]] = {}
         with self._lock:
@@ -2492,7 +2867,9 @@ class NovelDedupService:
             _flush_audit_logs()
             if moved_set:
                 self.fp_store.delete_paths(moved_set)
+                self.fp_store.checkpoint_wal()
                 self._prune_moved_from_groups(moved_set)
+            release_idle_memory()
 
             elapsed_final = round(time.monotonic() - t0_mono, 2)
             err_tail = f"（另有 {len(all_errors)} 项跳过/失败）" if all_errors else ""
@@ -3058,7 +3435,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="filter-inputs">
         <input type="text" class="search-input" id="inpSearch" placeholder="搜索文件名 / 路径 / 摘要关键字…" oninput="onFilterChange()" />
         <select class="sort-select" id="selSort" onchange="onFilterChange()">
-          <option value="default">排序：完全重复优先 + 可释放空间</option>
+          <option value="default">排序：默认（完全重复优先 + 可释放空间）</option>
+          <option value="similarity_desc">排序：按相似度从高到低</option>
+          <option value="similarity_asc">排序：按相似度从低到高</option>
           <option value="bytes">排序：可释放空间从大到小</option>
           <option value="chars">排序：小说有效字数从多到少</option>
           <option value="count">排序：组内重复文件数从多到少</option>
@@ -3542,13 +3921,28 @@ INDEX_HTML = r"""<!DOCTYPE html>
         );
       });
 
+      // 确定性多级 tie-breaker（同分时：完全重复组优先 -> 可释放空间 -> 最大有效字数 -> 文件数 -> 保留路径字典序）
+      function tieBreakGroups(a, b) {
+        const aExact = a.group_type === 'exact' ? 0 : 1;
+        const bExact = b.group_type === 'exact' ? 0 : 1;
+        if (aExact !== bExact) return aExact - bExact;
+        if (b.removable_bytes !== a.removable_bytes) return b.removable_bytes - a.removable_bytes;
+        if (b.max_effective_chars !== a.max_effective_chars) return b.max_effective_chars - a.max_effective_chars;
+        if (b.files.length !== a.files.length) return b.files.length - a.files.length;
+        return String(a.keep_rel_path || '').localeCompare(String(b.keep_rel_path || ''));
+      }
+
       list = list.slice();
-      if (sortBy === 'bytes') {
-        list.sort((a, b) => b.removable_bytes - a.removable_bytes);
+      if (sortBy === 'similarity_desc') {
+        list.sort((a, b) => (b.max_similarity - a.max_similarity) || tieBreakGroups(a, b));
+      } else if (sortBy === 'similarity_asc') {
+        list.sort((a, b) => (a.max_similarity - b.max_similarity) || tieBreakGroups(a, b));
+      } else if (sortBy === 'bytes') {
+        list.sort((a, b) => (b.removable_bytes - a.removable_bytes) || (b.max_similarity - a.max_similarity) || tieBreakGroups(a, b));
       } else if (sortBy === 'chars') {
-        list.sort((a, b) => b.max_effective_chars - a.max_effective_chars);
+        list.sort((a, b) => (b.max_effective_chars - a.max_effective_chars) || (b.max_similarity - a.max_similarity) || tieBreakGroups(a, b));
       } else if (sortBy === 'count') {
-        list.sort((a, b) => b.files.length - a.files.length);
+        list.sort((a, b) => (b.files.length - a.files.length) || (b.max_similarity - a.max_similarity) || tieBreakGroups(a, b));
       }
       return list;
     }
@@ -3645,7 +4039,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
               <div class="group-title-area">
                 <strong>组 #${grp.group_id}</strong>
                 ${typeBadge}
-                <span class="group-meta">共 ${grp.files.length} 个文件 · 最长 ${grp.max_effective_chars.toLocaleString()} 字 · 可腾出 ${formatBytes(grp.removable_bytes)}</span>
+                <span class="group-meta">相似度 ${(Number(grp.max_similarity || 0) * 100).toFixed(1)}% · 共 ${grp.files.length} 个文件 · 最长 ${grp.max_effective_chars.toLocaleString()} 字 · 可腾出 ${formatBytes(grp.removable_bytes)}</span>
                 ${warnBadge}
               </div>
             </div>
@@ -4050,7 +4444,16 @@ class DedupHTTPHandler(BaseHTTPRequestHandler):
             if route in ("/", "/index.html"):
                 self._send_html(INDEX_HTML)
             elif route == "/api/health":
-                self._send_json({"status": "ok", "version": APP_VERSION})
+                # 借由容器周期性健康检查顺带触发超时空闲分组缓存回收（零额外后台轮询线程开销）
+                self.service.maybe_evict_idle_cache(force=False)
+                self._send_json(
+                    {
+                        "status": "ok",
+                        "version": APP_VERSION,
+                        "rss_mb": get_process_rss_mb(),
+                        "groups_cached_in_ram": self.service.is_groups_cached_in_ram(),
+                    }
+                )
             elif route == "/api/config":
                 self._send_json(
                     {
@@ -4061,12 +4464,35 @@ class DedupHTTPHandler(BaseHTTPRequestHandler):
                         "default_containment": self.service.default_containment,
                         "default_similarity": self.service.default_similarity,
                         "default_min_chars": self.service.default_min_chars,
+                        "idle_cache_ttl_sec": self.service.idle_cache_ttl_sec,
+                        "rss_mb": get_process_rss_mb(),
                     }
                 )
             elif route == "/api/scan/status":
                 self._send_json(self.service.get_status())
             elif route == "/api/scan/results":
-                self._send_json(self.service.get_results())
+                # 支持可选查询参数（不传时完全保持向后兼容默认排序）：
+                # ?sort_by=similarity|default|bytes|chars|count & order=desc|asc & group_type=all|exact|similar & min_similarity=0.8 & q=关键字
+                qs = parse_qs(parsed.query)
+                sort_by = (qs.get("sort_by") or ["default"])[0]
+                order = (qs.get("order") or qs.get("sort_order") or ["desc"])[0]
+                group_type = (qs.get("group_type") or ["all"])[0]
+                query_kw = (qs.get("q") or qs.get("query") or [""])[0]
+                raw_min_sim = (qs.get("min_similarity") or [""])[0].strip()
+                min_sim: Optional[float] = None
+                if raw_min_sim != "":
+                    try:
+                        min_sim = float(raw_min_sim)
+                    except ValueError as exc:
+                        raise ValueError(f"非法的 min_similarity 数值: {raw_min_sim}") from exc
+                data = self.service.get_results(
+                    sort_by=sort_by,
+                    order=order,
+                    group_type=group_type,
+                    min_similarity=min_sim,
+                    query=query_kw,
+                )
+                self._send_json(data)
             elif route == "/api/scan/history":
                 self._send_json({"history": self.service.list_scan_history(limit=120)})
             elif route == "/api/cleanup/status":
@@ -4137,6 +4563,20 @@ class DedupHTTPHandler(BaseHTTPRequestHandler):
                     return
                 result = self.service.quarantine_files([str(p) for p in rel_paths])
                 self._send_json(result)
+            elif route == "/api/cache/release":
+                before_rss = get_process_rss_mb()
+                evicted = self.service.maybe_evict_idle_cache(force=True)
+                if not evicted:
+                    release_idle_memory()
+                after_rss = get_process_rss_mb()
+                self._send_json(
+                    {
+                        "evicted": evicted,
+                        "rss_before_mb": before_rss,
+                        "rss_after_mb": after_rss,
+                        "groups_cached_in_ram": self.service.is_groups_cached_in_ram(),
+                    }
+                )
             elif route == "/api/restore":
                 q_rel = str(payload.get("quarantine_rel_path") or "")
                 s_rel = str(payload.get("src_rel_path") or "")
@@ -4226,6 +4666,12 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("STATE_DIR", ""),
         help="扫描状态与断点指纹库持久化目录 (默认存放在 QUARANTINE_DIR/.dedup_state 下)",
     )
+    parser.add_argument(
+        "--idle-cache-ttl",
+        type=int,
+        default=int(os.environ.get("IDLE_CACHE_TTL_SEC", str(DEFAULT_IDLE_CACHE_TTL_SEC))),
+        help=f"无任务空闲达到该秒数后自动卸载内存分组快照归还物理内存，0 为不自动卸载 (默认 {DEFAULT_IDLE_CACHE_TTL_SEC})",
+    )
     return parser.parse_args()
 
 
@@ -4250,6 +4696,7 @@ def main() -> None:
         default_min_chars=args.min_chars,
         max_file_mb=args.max_file_mb,
         state_dir=state_dir,
+        idle_cache_ttl_sec=args.idle_cache_ttl,
     )
 
     server = create_http_server(args.host, args.port, service)

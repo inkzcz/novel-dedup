@@ -6,6 +6,7 @@ README.md
 LICENSE
 export_image.ps1
 docker-compose.yml
+test_*.py
 .dedup_state/
 novels/
 quarantine/

@@ -4,9 +4,11 @@ FROM ${BASE_IMAGE}
 LABEL maintainer="Novel-Duplicate-Finder" \
       description="Lightweight NAS .txt novel deduplication and safe quarantine Web UI"
 
-ENV APP_VERSION=1.3.0 \
+ENV APP_VERSION=1.4.0 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=65536 \
     TZ=Asia/Shanghai \
     HOST=0.0.0.0 \
     PORT=8080 \
@@ -15,7 +17,8 @@ ENV APP_VERSION=1.3.0 \
     DEFAULT_CONTAINMENT_THRESHOLD=0.80 \
     DEFAULT_SIMILARITY_THRESHOLD=0.75 \
     DEFAULT_MIN_CHARS=80 \
-    MAX_FILE_SIZE_MB=50
+    MAX_FILE_SIZE_MB=50 \
+    IDLE_CACHE_TTL_SEC=600
 
 WORKDIR /app
 

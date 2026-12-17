@@ -95,7 +95,29 @@ python app.py --scan-dir ./novels --quarantine-dir ./quarantine --port 8080
 | `DEFAULT_SIMILARITY_THRESHOLD` | `0.75` | WebUI 默认整体相似度阈值（`0.50` ~ `0.99`） |
 | `DEFAULT_MIN_CHARS` | `80` | 参与高相似/包含聚类的最低有效字数（低于此值仅做 100% 完全重复匹配） |
 | `MAX_FILE_SIZE_MB` | `50` | 单个 `.txt` 最大扫描体积上限（MB），超出将安全跳过防爆内存 |
-| `APP_VERSION` | `1.3.0` | WebUI 顶部显示的服务版本号 |
+| `IDLE_CACHE_TTL_SEC` | `600` | 无任务空闲达到该秒数（默认 10 分钟）后自动卸载内存分组快照并调用 `malloc_trim` 归还物理页（磁盘快照完整保留，下次打开页面透明重载；设 `0` 禁用） |
+| `APP_VERSION` | `1.4.0` | WebUI 顶部显示的服务版本号 |
+
+---
+
+## 结果查询与“按相似度排序”接口说明
+
+`GET /api/scan/results` 在保持无参调用 100% 向后兼容的基础上，支持候选集预过滤与多维确定性排序参数：
+
+```http
+GET /api/scan/results?sort_by=similarity&order=desc&group_type=all&min_similarity=0.80&q=关键词
+```
+
+- `sort_by`（可选，默认 `default`）：
+  - `default`：原有默认排序（完全重复组优先 -> 可释放空间 -> 最大有效字数）；
+  - `similarity`：**按组最高相似度/包含度 (`max_similarity`) 排序**；
+  - `bytes` / `chars` / `count`：按可释放空间 / 最大有效字数 / 组内文件数排序。
+- `order`（可选，默认 `desc`）：`desc`（从高到低，默认相似度高在前）或 `asc`（从低到高）。
+- `group_type`（可选，默认 `all`）：`all` | `exact` | `similar`。
+- `min_similarity`（可选，`0.0` ~ `1.0`）：过滤最低相似度阈值。
+- `q`（可选）：按文件名、相对路径或首尾摘要关键字预过滤。
+- **同分确定性 Tie-Breaker 规则**（避免排序结果顺序抖动）：当主排序分值相同时，固定依次按 `完全重复组优先 -> 可释放字节降序 -> 最大有效字数降序 -> 组内文件数降序 -> 推荐保留项相对路径字典序升序` 决出唯一全序。
+- **手动释放空闲缓存接口**：`POST /api/cache/release` 可在空闲态立即卸载内存分组列表并回收空闲堆页（`GET /api/health` 亦返回实时 `rss_mb` 与 `groups_cached_in_ram` 状态）。
 
 ---
 
