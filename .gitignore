@@ -1,0 +1,40 @@
+# Docker 导出的离线镜像包
+*.tar
+*.tar.gz
+
+# 扫描状态快照、断点续传 SQLite 指纹库与运行/审计日志
+.dedup_state/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.log
+*.jsonl
+*.tmp.*
+scan_state.json
+scan_groups_snapshot.json
+
+# 本地挂载或测试用的小说书库与隔离回收目录
+novels/
+quarantine/
+books/
+data/
+test_novels/
+test_quarantine/
+
+# Python 字节码与虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+
+# 环境变量与编辑器/系统杂项
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

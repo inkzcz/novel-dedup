@@ -1,0 +1,62 @@
+services:
+  novel-dedup:
+    # ==================== 1. 镜像来源配置 ====================
+    # 【默认：适合极空间/NAS 导入 .tar 镜像后直接离线启动】
+    image: novel-dedup:latest
+    pull_policy: never
+
+    # 【可选：若上传了源码并希望现场构建，取消下方 3 行注释并注释掉上方 pull_policy】
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+
+    container_name: novel-dedup
+    restart: unless-stopped
+
+    # ==================== 2. 内存与资源上限保护 ====================
+    # 默认限制最高 1GB 内存（平时空闲仅占 ~30MB，万本级小说扫描也留足余量，同时保护 NAS 宿主机不被撑满；2GB 小内存机型可改为 512m）
+    # 注意：无需配置 memswap_limit，避免部分未开启 swapaccount 的 NAS 内核报错
+    mem_limit: 1g
+    # 可选限制 CPU 核数（如希望扫描时不占满所有核心，可取消下一行注释，例如限制最多用 2 核）：
+    # cpus: 2.0
+
+    # ==================== 3. 可选权限配置 (UID:GID) ====================
+    # user: "1000:1000"
+
+    # ==================== 4. 端口映射 ====================
+    ports:
+      - "8080:8080"
+
+    # ==================== 5. 运行参数与单文件体积保护 ====================
+    environment:
+      - TZ=Asia/Shanghai
+      - HOST=0.0.0.0
+      - PORT=8080
+      - SCAN_DIR=/data/novels
+      - QUARANTINE_DIR=/data/quarantine
+      - DEFAULT_CONTAINMENT_THRESHOLD=0.80
+      - DEFAULT_SIMILARITY_THRESHOLD=0.75
+      - DEFAULT_MIN_CHARS=80
+      # 单个 .txt 文件最大扫描上限（默认 50MB ≈ 1700 万汉字），超出将安全跳过防爆内存
+      - MAX_FILE_SIZE_MB=50
+
+    # ==================== 6. 目录挂载（★在极空间部署时请替换冒号左侧真实路径★） ====================
+    volumes:
+      # 【必改 1】待查重的小说根目录（极空间 Compose 编辑框旁可点「查询路径」复制真实路径）
+      - ./novels:/data/novels
+      # 【必改 2】安全隔离回收目录（不可与上方小说目录相同）
+      - ./quarantine:/data/quarantine
+
+    # ==================== 7. 宽限健康检查（防高负载扫描误判“非正常”） ====================
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, http.client; c = http.client.HTTPConnection('127.0.0.1', int(os.environ.get('PORT', '8080')), timeout=10); c.request('GET', '/api/health'); r = c.getresponse(); raise SystemExit(0 if r.status == 200 else 1)"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 20s
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
