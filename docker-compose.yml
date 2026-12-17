@@ -37,6 +37,8 @@ services:
       - DEFAULT_CONTAINMENT_THRESHOLD=0.80
       - DEFAULT_SIMILARITY_THRESHOLD=0.75
       - DEFAULT_MIN_CHARS=80
+      # 是否默认开启离线简体/繁体（含港台异体字与引号）通配查重（1=开启，0=关闭；也可在 WebUI 随时勾选切换，绝不修改原小说文件）
+      - ENABLE_TRAD_TO_SIMP=1
       # 单个 .txt 文件最大扫描上限（默认 50MB ≈ 1700 万汉字），超出将安全跳过防爆内存
       - MAX_FILE_SIZE_MB=50
       # 无任务空闲满 600 秒（10 分钟）后自动卸载内存中的分组结果缓存并归还物理页（磁盘快照完整保留，下次打开网页自动秒级重载；设为 0 则常驻内存不卸载）
