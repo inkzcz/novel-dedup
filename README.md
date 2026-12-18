@@ -62,7 +62,7 @@ powershell -ExecutionPolicy Bypass -File .\export_image.ps1
 powershell -ExecutionPolicy Bypass -File .\export_image.ps1 -Arch arm64
 ```
 
-脚本会自动读取 `app.py` 中的版本号并生成 `novel-dedup-v<版本号>-amd64.tar`（同时包含 `novel-dedup:v<版本号>` 与 `novel-dedup:latest` 标签）：
+脚本会自动读取 `app.py` 中的版本号并生成 `novel-dedup-v<版本号>-amd64.tar`（仅包含单一版本标签 `novel-dedup:v<版本号>`，避免导入极空间后出现 `latest` 与版本号两个重复镜像）：
 1. 将生成的 `.tar` 上传至极空间个人空间；
 2. 打开极空间 **Docker -> 镜像 -> 本地镜像 -> 从极空间导入**；
 3. 使用 `docker-compose.yml`（通过极空间 Compose 编辑器的「查询路径」填入小说目录和隔离目录真实路径）或直接在图形向导中添加容器：
