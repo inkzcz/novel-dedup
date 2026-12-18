@@ -1,8 +1,8 @@
 services:
   novel-dedup:
     # ==================== 1. 镜像来源配置 ====================
-    # 【默认：适合极空间/NAS 导入 .tar 镜像后直接离线启动】
-    image: novel-dedup:latest
+    # 【默认：适合极空间/NAS 导入对应版本 .tar 镜像后直接离线启动（单一版本标签，避免与 latest 重复）】
+    image: novel-dedup:v1.5.0
     pull_policy: never
 
     # 【可选：若上传了源码并希望现场构建，取消下方 3 行注释并注释掉上方 pull_policy】

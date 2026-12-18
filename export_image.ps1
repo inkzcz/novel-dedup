@@ -55,8 +55,7 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     $OutputPath = Join-Path $WorkDir ("{0}-{1}-{2}.tar" -f $ImageName, $VersionTag, $Arch)
 }
 
-$FullTag = "{0}:latest" -f $ImageName
-$VersionedFullTag = "{0}:{1}" -f $ImageName, $VersionTag
+$TargetTag = "{0}:{1}" -f $ImageName, $VersionTag
 $Platform = "linux/{0}" -f $Arch
 
 Write-Host "============================================================" -ForegroundColor Cyan
@@ -64,7 +63,7 @@ Write-Host " 极空间 (ZOS) Docker 镜像一键打包工具" -ForegroundColor C
 Write-Host " 工作目录 : $WorkDir"
 Write-Host " 应用版本 : $VersionTag"
 Write-Host " 目标架构 : $Platform"
-Write-Host " 镜像标签 : $VersionedFullTag (同步标记 $FullTag)"
+Write-Host " 镜像标签 : $TargetTag (单一版本标签，不附带冗余 latest)"
 Write-Host " 导出路径 : $OutputPath"
 Write-Host "============================================================" -ForegroundColor Cyan
 
@@ -139,7 +138,7 @@ if ($CachedArch -ne $Platform) {
 # 禁用 BuildKit 默认的 provenance/sbom 附加清单，确保极空间 ZOS 导入后完美识别镜像名与标签
 $env:BUILDX_NO_DEFAULT_ATTESTATIONS = "1"
 Write-Host "[3/4] 正在构建镜像 ($Platform)..." -ForegroundColor Cyan
-cmd /c "docker image rm -f $FullTag >nul 2>nul"
+cmd /c "docker image rm -f $TargetTag >nul 2>nul"
 docker buildx build `
     --platform $Platform `
     --pull=false `
@@ -147,31 +146,25 @@ docker buildx build `
     --provenance=false `
     --sbom=false `
     --load `
-    -t $FullTag `
+    -t $TargetTag `
     .
 
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[回退] buildx 构建失败，尝试使用传统 docker build..." -ForegroundColor Yellow
-    docker build --platform $Platform --build-arg "BASE_IMAGE=$BuildBaseArg" -t $FullTag .
+    docker build --platform $Platform --build-arg "BASE_IMAGE=$BuildBaseArg" -t $TargetTag .
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[错误] Docker 镜像构建失败，请检查网络或 Docker Desktop 状态。" -ForegroundColor Red
         exit 1
     }
 }
 
-# 4. 同步打上语义版本号标签并导出带版本号的 .tar 包
-$SaveTags = @($FullTag)
-if ($VersionedFullTag -ne $FullTag) {
-    docker tag $FullTag $VersionedFullTag
-    $SaveTags = @($VersionedFullTag, $FullTag)
-}
-
-Write-Host "[4/4] 正在导出镜像到 $OutputPath ..." -ForegroundColor Cyan
+# 4. 仅以单一版本号标签导出 .tar 包（避免导入极空间后同时出现 latest 与版本号两个镜像）
+Write-Host "[4/4] 正在导出单一标签镜像 ($TargetTag) 到 $OutputPath ..." -ForegroundColor Cyan
 if (Test-Path $OutputPath) {
     Remove-Item -Path $OutputPath -Force
 }
 
-docker save -o $OutputPath @SaveTags
+docker save -o $OutputPath $TargetTag
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $OutputPath)) {
     Write-Host "[错误] docker save 导出失败！" -ForegroundColor Red
     exit 1
