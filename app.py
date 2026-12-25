@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-NAS TXT 小说查重与安全清理服务 (Novel Duplicate Finder) v1.5.0
+NAS TXT 小说查重与安全清理服务 (Novel Duplicate Finder) v1.6.0
 
 核心特性（纯 Python 3.11+ 标准库，零爬虫/视频/第三方依赖）：
 1. 10万+ 大规模书库高性能与极低空闲内存引擎：
@@ -15,7 +15,7 @@ NAS TXT 小说查重与安全清理服务 (Novel Duplicate Finder) v1.5.0
    - 支持按相似度升降序（默认降序）及确定性多级 tie-breaker（组类型 -> 可释放字节 -> 最大字数 -> 文件数 -> 基准路径字典序），支持候选集预过滤且完全向后兼容。
 4. 断点续传与异常/重启恢复：
    - 支持中断或容器重启后选择“接着断点继续扫描”或“重新全量扫描”，原子 JSON 落盘保留阶段成果。
-5. 批量安全隔离实时进度条 + 审计日志 + 一键无损还原 + 动态版本号回显。
+5. 全文 TXT 直接打开与双栏全文并排对比 + 100%包含子集自动归入完全重复组 + 批量安全隔离实时进度条 + 审计日志 + 一键无损还原。
 """
 
 from __future__ import annotations
@@ -42,12 +42,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import zip_longest
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from urllib.parse import parse_qs, quote, urlparse
 
 
-APP_VERSION = os.environ.get("APP_VERSION", "1.5.0").strip() or "1.5.0"
+APP_VERSION = os.environ.get("APP_VERSION", "1.6.0").strip() or "1.6.0"
 
 
 def _parse_bool_flag(val: Any, default: bool = True) -> bool:
@@ -264,6 +265,11 @@ VOLATILE_TITLE_RE = re.compile(
     r"[（(\[【]\s*(?:更新至|更至|连载至|完结|未完|连载中?|全文完|番外完|精校|全本|校对|\d+\s*[-~～至]\s*\d+[^）)\]】]*)\s*[）)\]】]"
     r"|(?:更新至|更至)第?[零〇一二三四五六七八九十百千万\d]+[章节回篇].*$"
     r"|(?:\(\d+\)|（\d+）|-\s*副本|_副本|\bcopy\b)"
+)
+
+CHAPTER_HEADING_RE = re.compile(
+    r"^[ \t\u3000]{0,6}(?:第[零〇一二三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟萬0-9]{1,9}[章节回卷集部篇幕]|(?:楔子|序章|序言|引子|前言|番外|后记|後記|尾声|尾聲|终章|終章)(?:[ \t\u3000:：\-—]|$))[^\r\n]{0,48}",
+    re.MULTILINE,
 )
 
 
@@ -1439,6 +1445,7 @@ class NovelDedupService:
 
         hs, hl = shorter.chunk_hashes, longer.chunk_hashes
         joint_mask = shorter.hash_mask | longer.hash_mask
+        inter = 0
         if not hs or not hl:
             chunk_contain = 0.0
             chunk_dice = 0.0
@@ -1470,25 +1477,36 @@ class NovelDedupService:
                     else 0.0
                 )
 
-        # 仅在短篇（有效块 < 24）或临界相似度区间时按需从磁盘加载双方探针复核
-        need_probe = (
+        within_probe_size = (
             longer.size_bytes <= 16 * 1024 * 1024
             and shorter.size_bytes <= 16 * 1024 * 1024
-            and (
-                hs_effective_len < 24
-                or (0.35 <= chunk_contain < min(1.0, containment_threshold + 0.05))
-            )
+        )
+        # 当 CDC 切块仅有极少首尾边界块（<=3块）因截断未对齐时，复核短版纯净文本是否 100% 完整作为子串包含于长版中
+        near_full_boundary = (
+            hs_effective_len > 0
+            and chunk_contain < 1.0
+            and (hs_effective_len - inter) <= 3
+        )
+        # 短篇（有效块 < 24）或临界相似度区间按需加载探针复核
+        need_probe = within_probe_size and (
+            hs_effective_len < 24
+            or (0.35 <= chunk_contain < min(1.0, containment_threshold + 0.05))
+            or near_full_boundary
         )
 
         probe_contain = 0.0
         if need_probe:
             shorter_pure = get_pure_text_fn(shorter.rel_path)
-            probes = extract_probes_from_pure(shorter_pure)
-            if probes:
+            if shorter_pure:
                 longer_pure = get_pure_text_fn(longer.rel_path)
                 if longer_pure:
-                    hits = sum(1 for p in probes if p in longer_pure)
-                    probe_contain = hits / len(probes)
+                    if shorter_pure in longer_pure:
+                        probe_contain = 1.0
+                    elif not near_full_boundary:
+                        probes = extract_probes_from_pure(shorter_pure)
+                        if probes:
+                            hits = sum(1 for p in probes if p in longer_pure)
+                            probe_contain = hits / len(probes)
 
         containment = max(chunk_contain, probe_contain)
         derived_dice = (
@@ -2463,10 +2481,7 @@ class NovelDedupService:
     ) -> DuplicateGroup:
         keeper = self.pick_best_keeper(files_cluster)
         unique_hashes = {e.exact_hash for e in files_cluster}
-        is_exact_group = len(unique_hashes) == 1
-
-        group_type = "exact" if is_exact_group else "similar"
-        group_type_label = "完全重复组" if is_exact_group else "高相似/包含组"
+        is_all_same_hash = len(unique_hashes) == 1
 
         others = [e for e in files_cluster if e.rel_path != keeper.rel_path]
         others.sort(key=lambda e: (-e.effective_chars, e.rel_path))
@@ -2475,6 +2490,7 @@ class NovelDedupService:
         file_views: List[GroupFileView] = []
         removable_bytes = 0
         max_sim = 0.0
+        all_non_keep_fully_covered = True
 
         # 建立 exact_hash -> 持有切块数组的代表映射（供组内不同版本同哈希副本计算相对推荐项的相似度）
         rep_by_hash: Dict[str, SlimEntry] = {}
@@ -2515,7 +2531,23 @@ class NovelDedupService:
                 )
                 removable_bytes += entry.size_bytes
                 max_sim = max(max_sim, sim, contain)
-                if entry.effective_chars < keeper.effective_chars and contain >= containment_threshold:
+                # 当非保留项字数不大于推荐项且包含度达到 100.0% (>= 0.9995) 时，其有效正文已被推荐保留项 100% 无损覆盖
+                is_full_contain = (
+                    entry.effective_chars <= keeper.effective_chars
+                    and contain >= 0.9995
+                )
+                if not is_full_contain:
+                    all_non_keep_fully_covered = False
+
+                if is_full_contain:
+                    rel_type = "contained"
+                    diff_note = (
+                        f"（旧版/子集，少 {abs(char_diff):,} 字）"
+                        if char_diff < 0
+                        else "（标点差异，正文 100% 一致）"
+                    )
+                    rel_label = f"100% 完全包含于推荐项{diff_note}"
+                elif entry.effective_chars < keeper.effective_chars and contain >= containment_threshold:
                     rel_type = "contained"
                     rel_label = f"旧版/子集 · {contain * 100:.1f}% 包含于推荐项（少 {abs(char_diff):,} 字）"
                 else:
@@ -2547,6 +2579,16 @@ class NovelDedupService:
                     tail_preview=tail_prev,
                 )
             )
+
+        # 100% 正文一致组 与 组内所有重复项均 100% 包含于推荐保留项的无损子集组，统一归入“完全重复组”
+        is_exact_group = is_all_same_hash or all_non_keep_fully_covered
+        group_type = "exact" if is_exact_group else "similar"
+        if is_all_same_hash:
+            group_type_label = "完全重复组"
+        elif is_exact_group:
+            group_type_label = "完全重复组（100%包含）"
+        else:
+            group_type_label = "高相似/包含组"
 
         # 组内非保留项按相似度/包含度降序 -> 有效字数降序 -> 体积降序 -> 相对路径升序做确定性排序
         if len(file_views) > 2:
@@ -2816,6 +2858,390 @@ class NovelDedupService:
             "left": read_sections(left_rel),
             "right": read_sections(right_rel),
         }
+
+    def open_txt_file(
+        self, rel_path: str, raw_bytes: bool = False
+    ) -> Tuple[Path, str, Optional[bytes]]:
+        """
+        直接打开原 .txt 小说文件（只读，绝不修改磁盘文件）：
+        - raw_bytes=True：用于原始文件下载，返回磁盘路径供 HTTP 流式分块输出；
+        - raw_bytes=False（默认）：自动识别 GB18030/GBK/UTF-16/UTF-8 并统一转为 UTF-8 纯文本，确保浏览器新标签页直开绝不乱码。
+        """
+        full = self.resolve_scan_rel_path(rel_path)
+        if not full.exists() or not full.is_file():
+            raise FileNotFoundError(f"文件不存在或已移入隔离区: {rel_path}")
+        st = full.lstat()
+        if raw_bytes:
+            return full, "ORIGINAL", None
+        if st.st_size > self.max_file_bytes:
+            raise ValueError(
+                f"文件体积超过在线直开上限 ({self.max_file_bytes // (1024 * 1024)}MB)，请使用下载原文件查看"
+            )
+        raw = full.read_bytes()
+        decoded, enc, _ = decode_txt_bytes(raw)
+        del raw
+        utf8_payload = decoded.encode("utf-8")
+        del decoded
+        return full, enc, utf8_payload
+
+    @staticmethod
+    def _iter_substantive_lines(
+        text: str, use_t2s: bool
+    ) -> Iterator[Tuple[int, int, str]]:
+        """
+        O(1) 额外内存流式生成非空白、非 Discuz! 版务干扰行的 (行起始字符偏移, 1-based行号, 归一化行文本)，
+        用于在百万字长篇小说间毫秒级精确定位首处实质正文差异行或短版截断处。
+        """
+        pos = 0
+        line_no = 1
+        n = len(text)
+        while pos < n:
+            nl = text.find("\n", pos)
+            if nl == -1:
+                raw_line = text[pos:]
+                next_pos = n
+            else:
+                raw_line = text[pos:nl]
+                next_pos = nl + 1
+
+            stripped = raw_line.strip()
+            if stripped:
+                cleaned_ln = ZERO_WIDTH_RE.sub("", stripped)
+                skip = False
+                if len(cleaned_ln) <= 220:
+                    if ("附件" in cleaned_ln and DISCUZ_ATTACH_LINE_RE.match(cleaned_ln)) or (
+                        ("本帖" in cleaned_ln or "本主" in cleaned_ln)
+                        and (
+                            DISCUZ_PSTATUS_LINE_RE.match(cleaned_ln)
+                            or DISCUZ_THREADMOD_LINE_RE.match(cleaned_ln)
+                        )
+                    ):
+                        skip = True
+                    elif "本帖" in cleaned_ln or "本主" in cleaned_ln:
+                        cleaned_ln = DISCUZ_PSTATUS_INLINE_RE.sub("", cleaned_ln)
+                        cleaned_ln = DISCUZ_THREADMOD_INLINE_RE.sub("", cleaned_ln)
+                if not skip:
+                    compact_ln = ALL_WHITESPACE_RE.sub("", cleaned_ln)
+                    if compact_ln:
+                        if use_t2s:
+                            compact_ln = normalize_trad_to_simp(compact_ln)
+                        yield (pos, line_no, compact_ln)
+
+            pos = next_pos
+            line_no += 1
+
+    @staticmethod
+    def _snap_context_offset(text: str, target_offset: int, lead_chars: int = 450) -> int:
+        """将跳转目标字符偏移向前对齐到最近的换行符边界，保留适量上下文并保证行首完整。"""
+        n = len(text)
+        if n == 0 or target_offset <= 0:
+            return 0
+        clamped = min(n, max(0, target_offset))
+        start_probe = max(0, clamped - max(0, lead_chars))
+        if start_probe == 0:
+            return 0
+        nl = text.find("\n", start_probe)
+        if nl != -1 and nl < clamped:
+            return nl + 1
+        prev_nl = text.rfind("\n", 0, clamped)
+        return (prev_nl + 1) if prev_nl != -1 else 0
+
+    @staticmethod
+    def _slice_aligned_window(
+        text: str,
+        rel_path: str,
+        filename: str,
+        size_bytes: int,
+        encoding: str,
+        effective_chars: int,
+        total_lines: int,
+        offset: int,
+        limit: int,
+    ) -> Dict[str, Any]:
+        n = len(text)
+        start = min(n, max(0, offset))
+        if start > 0 and start < n and text[start - 1] != "\n":
+            prev_nl = text.rfind("\n", max(0, start - 600), start)
+            if prev_nl != -1:
+                start = prev_nl + 1
+
+        end = min(n, start + limit)
+        if end < n:
+            tail_nl = text.rfind("\n", max(start + 1000, end - 2400), end)
+            if tail_nl != -1 and tail_nl >= start:
+                end = tail_nl + 1
+
+        chunk = text[start:end]
+        start_line = 1 + text.count("\n", 0, start)
+        chunk_lines = chunk.count("\n") + (1 if (chunk and not chunk.endswith("\n")) else 0)
+        end_line = start_line + max(0, chunk_lines - 1) if chunk else start_line
+
+        return {
+            "rel_path": rel_path,
+            "filename": filename,
+            "size_bytes": size_bytes,
+            "encoding": encoding,
+            "total_chars": n,
+            "effective_chars": effective_chars,
+            "total_lines": total_lines,
+            "offset": start,
+            "end_offset": end,
+            "start_line": start_line,
+            "end_line": end_line,
+            "has_prev": start > 0,
+            "has_more": end < n,
+            "content": chunk,
+        }
+
+    def get_full_txt_comparison(
+        self,
+        left_rel: str,
+        right_rel: str,
+        left_offset: int = 0,
+        right_offset: Optional[int] = None,
+        limit: int = 120000,
+        clean: bool = False,
+        include_markers: bool = True,
+        search_query: str = "",
+        search_from: int = 0,
+    ) -> Dict[str, Any]:
+        """
+        读取两个 .txt 小说完整文本用于双栏全文阅读与逐行对比（绝不修改原文件，请求结束立即释放全文内存）：
+        - 默认展示原汁原味原始 TXT 全文（clean=False），可选开启 clean=True 剥离 Discuz! 版务提示；
+        - 单次窗口默认加载 12 万字符（约 250 页图书，中短篇一次即加载 100% 全文；长篇支持无缝连续滚动加载或按章节/进度/差异点秒跳）；
+        - 自动计算 O(N) 首处实质正文差异行 (first_diff)、短版截断末尾位置 (shorter_end)、双栏章节大纲对齐点 (chapters) 及跨简繁全文搜索定位。
+        """
+        win_limit = max(2000, min(400000, int(limit or 120000)))
+        l_off = max(0, int(left_offset or 0))
+        r_off = l_off if right_offset is None else max(0, int(right_offset))
+        use_t2s = _parse_bool_flag(
+            self._scan_state["params"].get("enable_t2s"), self.default_enable_t2s
+        )
+
+        def _load_txt(rel: str) -> Tuple[str, str, int, int, int, str]:
+            full = self.resolve_scan_rel_path(rel)
+            if not full.exists() or not full.is_file():
+                raise FileNotFoundError(f"文件不存在或已移入隔离区: {rel}")
+            st = full.lstat()
+            if st.st_size > self.max_file_bytes:
+                raise ValueError(
+                    f"文件体积超过上限 ({self.max_file_bytes // (1024 * 1024)}MB)，请点击“直接打开TXT”或下载查看"
+                )
+            raw = full.read_bytes()
+            fsize = len(raw)
+            decoded, enc, _ = decode_txt_bytes(raw)
+            del raw
+            norm_nl = decoded.replace("\r\n", "\n").replace("\r", "\n")
+            del decoded
+            cleaned_for_cnt = strip_discuz_and_noise(norm_nl)
+            eff_chars = len(ALL_WHITESPACE_RE.sub("", cleaned_for_cnt))
+            body = cleaned_for_cnt if clean else norm_nl
+            del cleaned_for_cnt
+            if not clean:
+                del norm_nl
+            tot_lines = (body.count("\n") + 1) if body else 0
+            return full.name, enc, fsize, eff_chars, tot_lines, body
+
+        l_name, l_enc, l_size, l_eff, l_lines, l_text = _load_txt(left_rel)
+        r_name, r_enc, r_size, r_eff, r_lines, r_text = _load_txt(right_rel)
+
+        try:
+            search_hit: Optional[Dict[str, Any]] = None
+            kw = (search_query or "").strip()
+            if kw:
+                kw_low = kw.lower()
+                kw_norm = normalize_trad_to_simp(kw_low) if use_t2s else kw_low
+                start_from = max(0, int(search_from or 0))
+
+                def _find_kw(txt: str, from_idx: int) -> int:
+                    hay = normalize_trad_to_simp(txt).lower() if use_t2s else txt.lower()
+                    idx = hay.find(kw_norm, min(len(hay), from_idx))
+                    if idx == -1 and from_idx > 0:
+                        idx = hay.find(kw_norm, 0)
+                    return idx
+
+                l_hit = _find_kw(l_text, start_from)
+                r_hit = _find_kw(r_text, start_from)
+                if l_hit != -1 or r_hit != -1:
+                    if l_hit != -1:
+                        l_off = self._snap_context_offset(l_text, l_hit, lead_chars=300)
+                    if r_hit != -1:
+                        r_off = self._snap_context_offset(r_text, r_hit, lead_chars=300)
+                    elif l_hit != -1 and len(l_text) > 0:
+                        ratio = l_hit / max(1, len(l_text))
+                        r_off = self._snap_context_offset(
+                            r_text, int(ratio * len(r_text)), lead_chars=300
+                        )
+                    if l_hit == -1 and r_hit != -1 and len(r_text) > 0:
+                        ratio = r_hit / max(1, len(r_text))
+                        l_off = self._snap_context_offset(
+                            l_text, int(ratio * len(l_text)), lead_chars=300
+                        )
+                    next_from = max(
+                        (l_hit + len(kw)) if l_hit != -1 else 0,
+                        (r_hit + len(kw)) if r_hit != -1 else 0,
+                    )
+                    search_hit = {
+                        "found": True,
+                        "query": kw,
+                        "left_match_offset": l_hit,
+                        "right_match_offset": r_hit,
+                        "left_match_line": (1 + l_text.count("\n", 0, l_hit)) if l_hit != -1 else None,
+                        "right_match_line": (1 + r_text.count("\n", 0, r_hit)) if r_hit != -1 else None,
+                        "next_search_from": next_from,
+                    }
+                else:
+                    search_hit = {"found": False, "query": kw, "next_search_from": 0}
+
+            markers: Optional[Dict[str, Any]] = None
+            if include_markers:
+                identical_raw = (l_text == r_text)
+                first_diff: Optional[Dict[str, Any]] = None
+
+                if not identical_raw:
+                    for l_item, r_item in zip_longest(
+                        self._iter_substantive_lines(l_text, use_t2s),
+                        self._iter_substantive_lines(r_text, use_t2s),
+                    ):
+                        if l_item is None and r_item is not None:
+                            first_diff = {
+                                "kind": "shorter_cutoff",
+                                "label": f"左侧于末尾结束，右侧自第 {r_item[1]} 行起多出后续正文",
+                                "left_offset": self._snap_context_offset(l_text, len(l_text), 500),
+                                "right_offset": self._snap_context_offset(r_text, r_item[0], 500),
+                                "left_line": max(1, l_lines),
+                                "right_line": r_item[1],
+                            }
+                            break
+                        if r_item is None and l_item is not None:
+                            first_diff = {
+                                "kind": "shorter_cutoff",
+                                "label": f"右侧（短版）在此结束，左侧推荐项自第 {l_item[1]} 行起继续后续章节",
+                                "left_offset": self._snap_context_offset(l_text, l_item[0], 500),
+                                "right_offset": self._snap_context_offset(r_text, len(r_text), 500),
+                                "left_line": l_item[1],
+                                "right_line": max(1, r_lines),
+                            }
+                            break
+                        if l_item is not None and r_item is not None and l_item[2] != r_item[2]:
+                            first_diff = {
+                                "kind": "content_diff",
+                                "label": f"首处实质正文差异（左第 {l_item[1]} 行 vs 右第 {r_item[1]} 行）",
+                                "left_offset": self._snap_context_offset(l_text, l_item[0], 350),
+                                "right_offset": self._snap_context_offset(r_text, r_item[0], 350),
+                                "left_line": l_item[1],
+                                "right_line": r_item[1],
+                            }
+                            break
+
+                    if first_diff is None:
+                        # 实质正文（去空白/简繁归一化后）100%一致，仅存在排版换行/版务行或简繁字形差异
+                        raw_diff_idx = 0
+                        min_n = min(len(l_text), len(r_text))
+                        while raw_diff_idx < min_n and l_text[raw_diff_idx] == r_text[raw_diff_idx]:
+                            raw_diff_idx += 1
+                        l_ln = 1 + l_text.count("\n", 0, raw_diff_idx)
+                        r_ln = 1 + r_text.count("\n", 0, raw_diff_idx)
+                        first_diff = {
+                            "kind": "format_or_script_diff",
+                            "label": f"正文内容一致，仅在排版空白/版务或简繁字形有差异（首处位于第 {l_ln} 行）",
+                            "left_offset": self._snap_context_offset(l_text, raw_diff_idx, 300),
+                            "right_offset": self._snap_context_offset(r_text, raw_diff_idx, 300),
+                            "left_line": l_ln,
+                            "right_line": r_ln,
+                        }
+
+                shorter_end: Optional[Dict[str, Any]] = None
+                if abs(len(l_text) - len(r_text)) >= 30:
+                    if len(r_text) < len(l_text):
+                        anchor_l = (
+                            first_diff["left_offset"]
+                            if (first_diff and first_diff["kind"] == "shorter_cutoff")
+                            else self._snap_context_offset(l_text, len(r_text), 600)
+                        )
+                        shorter_end = {
+                            "shorter_side": "right",
+                            "label": f"右侧短版末尾位置（右共 {len(r_text):,} 字符 / 左共 {len(l_text):,} 字符）",
+                            "left_offset": anchor_l,
+                            "right_offset": self._snap_context_offset(r_text, len(r_text), 600),
+                        }
+                    else:
+                        anchor_r = (
+                            first_diff["right_offset"]
+                            if (first_diff and first_diff["kind"] == "shorter_cutoff")
+                            else self._snap_context_offset(r_text, len(l_text), 600)
+                        )
+                        shorter_end = {
+                            "shorter_side": "left",
+                            "label": f"左侧短版末尾位置（左共 {len(l_text):,} 字符 / 右共 {len(r_text):,} 字符）",
+                            "left_offset": self._snap_context_offset(l_text, len(l_text), 600),
+                            "right_offset": anchor_r,
+                        }
+
+                # 提取章节目录大纲并自动对齐右侧同名章节偏移，方便点击任意章节双栏同步对齐对照
+                right_chap_map: Dict[str, int] = {}
+                for m in CHAPTER_HEADING_RE.finditer(r_text):
+                    raw_t = m.group(0).strip()
+                    key_t = ALL_WHITESPACE_RE.sub(
+                        "", normalize_trad_to_simp(raw_t) if use_t2s else raw_t
+                    ).lower()
+                    if key_t and key_t not in right_chap_map:
+                        right_chap_map[key_t] = m.start()
+                        if len(right_chap_map) >= 1500:
+                            break
+
+                all_left_chaps: List[Tuple[str, int, int]] = []
+                for m in CHAPTER_HEADING_RE.finditer(l_text):
+                    raw_t = m.group(0).strip()
+                    l_pos = m.start()
+                    key_t = ALL_WHITESPACE_RE.sub(
+                        "", normalize_trad_to_simp(raw_t) if use_t2s else raw_t
+                    ).lower()
+                    if key_t in right_chap_map:
+                        r_pos = right_chap_map[key_t]
+                    else:
+                        r_pos = min(len(r_text), l_pos)
+                    all_left_chaps.append((raw_t[:42], l_pos, r_pos))
+                    if len(all_left_chaps) >= 1500:
+                        break
+                del right_chap_map
+
+                if len(all_left_chaps) > 240:
+                    step = len(all_left_chaps) / 240.0
+                    sampled = [all_left_chaps[int(i * step)] for i in range(240)]
+                else:
+                    sampled = all_left_chaps
+
+                markers = {
+                    "identical_raw": identical_raw,
+                    "first_diff": first_diff,
+                    "shorter_end": shorter_end,
+                    "chapters": [
+                        {"title": t, "left_offset": lo, "right_offset": ro}
+                        for (t, lo, ro) in sampled
+                    ],
+                }
+
+            left_win = self._slice_aligned_window(
+                l_text, left_rel, l_name, l_size, l_enc, l_eff, l_lines, l_off, win_limit
+            )
+            right_win = self._slice_aligned_window(
+                r_text, right_rel, r_name, r_size, r_enc, r_eff, r_lines, r_off, win_limit
+            )
+
+            resp: Dict[str, Any] = {
+                "clean": clean,
+                "limit": win_limit,
+                "left": left_win,
+                "right": right_win,
+            }
+            if markers is not None:
+                resp["markers"] = markers
+            if search_hit is not None:
+                resp["search_hit"] = search_hit
+            return resp
+        finally:
+            del l_text, r_text
 
     # ---------- 安全隔离回收（支持后台异步实时进度条 + 同步调用兼容） ----------
 
@@ -3402,7 +3828,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
 
     .modal-backdrop {
-      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78);
+      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.82);
       display: none; align-items: center; justify-content: center; z-index: 100; padding: 16px;
     }
     .modal-backdrop.open { display: flex; }
@@ -3411,22 +3837,90 @@ INDEX_HTML = r"""<!DOCTYPE html>
       width: 100%; max-width: 1180px; max-height: 88vh; display: flex; flex-direction: column;
       overflow: hidden;
     }
+    #compareModal { padding: 10px; }
+    #compareModal .modal.compare-modal-full {
+      max-width: 97vw; width: 97vw; height: 93vh; max-height: 93vh;
+    }
+    body.standalone-compare { overflow: hidden; }
+    body.standalone-compare > .container,
+    body.standalone-compare > .sticky-footer { display: none !important; }
+    body.standalone-compare #compareModal {
+      display: flex !important; padding: 0; background: var(--bg);
+    }
+    body.standalone-compare #compareModal .modal.compare-modal-full {
+      max-width: 100vw; width: 100vw; height: 100vh; max-height: 100vh;
+      border: none; border-radius: 0;
+    }
     .modal-header {
-      padding: 13px 18px; background: var(--panel-alt); border-bottom: 1px solid var(--border);
-      display: flex; align-items: center; justify-content: space-between;
+      padding: 11px 16px; background: var(--panel-alt); border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     }
-    .modal-header h3 { margin: 0; font-size: 16px; }
+    .modal-header h3 { margin: 0; font-size: 15.5px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .modal-body { padding: 16px 18px; overflow-y: auto; flex: 1; }
-    .compare-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-    @media (max-width: 820px) { .compare-cols { grid-template-columns: 1fr; } }
-    .compare-pane {
-      background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+    #compareModal .modal-body.compare-body-full {
+      padding: 0; overflow: hidden; display: flex; flex-direction: column; flex: 1; min-height: 0;
     }
-    .compare-sec-title { font-size: 12px; color: var(--exact); font-weight: 600; margin: 10px 0 4px; }
-    .compare-pre {
-      white-space: pre-wrap; word-break: break-all; font-size: 12.5px; color: #e2e8f0;
-      background: rgba(30, 41, 59, 0.55); padding: 8px; border-radius: 6px;
-      max-height: 190px; overflow-y: auto; margin: 0;
+    .file-name-link {
+      color: #f8fafc; text-decoration: none; font-weight: 600; font-size: 14px; word-break: break-all;
+    }
+    .file-name-link:hover { color: #60a5fa; text-decoration: underline; }
+    .row-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+    .cmp-toolbar {
+      padding: 8px 14px; background: rgba(15, 23, 42, 0.85); border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      font-size: 12.5px;
+    }
+    .cmp-tool-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .cmp-select, .cmp-search-inp {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 4px 8px; font-size: 12px;
+    }
+    .cmp-select { max-width: 210px; }
+    .cmp-search-inp { width: 165px; }
+    .cmp-cols-full {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 0; flex: 1; min-height: 0; overflow: hidden;
+    }
+    @media (max-width: 860px) {
+      .cmp-cols-full { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+    }
+    .cmp-pane-full {
+      display: flex; flex-direction: column; min-height: 0; min-width: 0;
+      border-right: 1px solid var(--border); background: #0b1220;
+    }
+    .cmp-pane-full:last-child { border-right: none; }
+    .cmp-pane-head {
+      padding: 8px 12px; background: rgba(30, 41, 59, 0.72); border-bottom: 1px solid var(--border);
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    }
+    .cmp-pane-scroll {
+      flex: 1; min-height: 0; overflow-y: auto; padding: 6px 0 18px;
+      font-family: "PingFang SC", "Microsoft YaHei", ui-monospace, Consolas, sans-serif;
+      font-size: 13.5px; line-height: 1.65; color: #e2e8f0;
+    }
+    .txt-line {
+      display: grid; grid-template-columns: 54px 1fr; gap: 8px; padding: 1px 12px 1px 6px;
+      border-left: 3px solid transparent;
+    }
+    .txt-line:hover { background: rgba(59, 130, 246, 0.08); }
+    .txt-ln {
+      color: #64748b; font-size: 11.5px; font-family: ui-monospace, Consolas, monospace;
+      text-align: right; user-select: none; padding-top: 1px;
+    }
+    .txt-tx { white-space: pre-wrap; word-break: break-all; min-height: 1.4em; }
+    .txt-line.is-diff {
+      background: rgba(245, 158, 11, 0.11); border-left-color: #f59e0b;
+    }
+    .txt-line.is-diff-keep {
+      background: rgba(16, 185, 129, 0.10); border-left-color: #10b981;
+    }
+    .txt-line.is-focus-line {
+      background: rgba(59, 130, 246, 0.24) !important; border-left-color: #60a5fa !important;
+    }
+    .cmp-mark {
+      background: #f59e0b; color: #0f172a; padding: 0 2px; border-radius: 3px; font-weight: 600;
+    }
+    .cmp-chunk-nav {
+      padding: 8px 14px; text-align: center;
     }
     .log-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     .log-table th, .log-table td {
@@ -3483,9 +3977,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <input type="checkbox" id="chkEnableT2S" checked style="width:auto;" />
           简繁通配查重
         </label>
-        <label class="param-item" style="cursor:pointer;">
-          <input type="checkbox" id="chkShowPreview" checked onchange="renderGroups()" style="width:auto;" />
-          展开首尾摘要预览
+        <label class="param-item" style="cursor:pointer;" title="可选在列表卡片下方展开简短首尾摘要；对比重复项可直接使用右侧“打开TXT全文对比”或“直开TXT”">
+          <input type="checkbox" id="chkShowPreview" onchange="renderGroups()" style="width:auto;" />
+          展开列表首尾摘要
         </label>
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -3537,9 +4031,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="stat-sub" id="stTotalBytes">总大小 0 B</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">完全重复组 (100%一致)</div>
+        <div class="stat-label">完全重复组 (100%一致/包含)</div>
         <div class="stat-value" style="color:var(--exact);" id="stExactGroups">0</div>
-        <div class="stat-sub">清洗空白与版务提示后正文相同</div>
+        <div class="stat-sub">正文完全一致，或旧版 100% 包含于推荐项</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">高相似 / 新旧包含组</div>
@@ -3596,14 +4090,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- 并排深度对比弹窗 -->
-  <div class="modal-backdrop" id="compareModal" onclick="if(event.target===this)closeCompareModal()">
-    <div class="modal">
+  <!-- 全屏双栏 TXT 全文并排对比阅读器 -->
+  <div class="modal-backdrop" id="compareModal" onclick="if(event.target===this && !document.body.classList.contains('standalone-compare'))closeCompareModal()">
+    <div class="modal compare-modal-full">
       <div class="modal-header">
-        <h3>📖 双文件头 / 中 / 尾清洗后正文对比</h3>
-        <button class="btn" onclick="closeCompareModal()">✕ 关闭</button>
+        <h3>
+          <span>📖 TXT 全文并排对比阅读器</span>
+          <span class="badge badge-exact" id="cmpDiffSummaryBadge" style="font-weight:500;">加载中…</span>
+        </h3>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <a class="btn" id="btnCmpStandaloneTab" href="#" target="_blank" rel="noopener" style="padding:5px 10px;font-size:12.5px;text-decoration:none;">↗ 新标签页全屏对比</a>
+          <button class="btn" onclick="closeCompareModal()" style="padding:5px 11px;">✕ 关闭</button>
+        </div>
       </div>
-      <div class="modal-body" id="compareBody">加载中…</div>
+      <div class="modal-body compare-body-full" id="compareBody">加载中…</div>
     </div>
   </div>
 
@@ -4101,9 +4601,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
       const cardsHtml = slice.map(grp => {
         const allCheckedInGroup = grp.files.every(f => selectedPaths.has(f.rel_path));
+        const typeLabelText = grp.group_type_label || (grp.group_type === 'exact' ? '完全重复组' : '高相似 / 包含组');
         const typeBadge = grp.group_type === 'exact'
-          ? `<span class="badge badge-exact">完全重复组</span>`
-          : `<span class="badge badge-similar">高相似 / 包含组</span>`;
+          ? `<span class="badge badge-exact">${escapeHtml(typeLabelText)}</span>`
+          : `<span class="badge badge-similar">${escapeHtml(typeLabelText)}</span>`;
         const warnBadge = allCheckedInGroup
           ? `<span class="badge badge-warn">⚠️ 警告：该组全部文件均已被勾选，建议至少保留 1 项</span>`
           : '';
@@ -4113,15 +4614,18 @@ INDEX_HTML = r"""<!DOCTYPE html>
           const pctWidth = grp.max_effective_chars > 0
             ? Math.max(4, Math.round((f.effective_chars / grp.max_effective_chars) * 100))
             : 100;
+          const isExactOrFullContain = f.relation_type === 'exact' || Number(f.containment || 0) >= 0.9995;
           const keepBadge = f.is_recommended_keep
             ? `<span class="badge badge-keep">★ 推荐保留</span>`
-            : `<span class="badge ${f.relation_type === 'exact' ? 'badge-exact' : 'badge-similar'}">${escapeHtml(f.relation_label)}</span>`;
+            : `<span class="badge ${isExactOrFullContain ? 'badge-exact' : 'badge-similar'}">${escapeHtml(f.relation_label)}</span>`;
           const errTag = f.has_decode_error
             ? `<span class="badge badge-warn">编码含损坏字符</span>`
             : '';
+          const rawTxtHref = `/api/file/raw?path=${encodeURIComponent(f.rel_path)}`;
+          const openTxtLink = `<a class="btn" style="padding:4px 9px;font-size:12px;text-decoration:none;" href="${rawTxtHref}" target="_blank" rel="noopener" title="在浏览器新标签页直接打开完整 TXT 原文（自动识别 GBK/UTF-8 防乱码）">📄 直开TXT</a>`;
           const compareBtn = !f.is_recommended_keep
-            ? `<button class="btn" style="padding:4px 9px;font-size:12px;" data-keep="${escapeHtml(grp.keep_rel_path)}" data-cur="${escapeHtml(f.rel_path)}" onclick="compareFromBtn(this)">与推荐项并排对比</button>`
-            : `<button class="btn" style="padding:4px 9px;font-size:12px;" data-group="${grp.group_id}" onclick="selectGroupDuplicates(${grp.group_id})">仅勾选本组重复项</button>`;
+            ? `<div class="row-actions"><button class="btn btn-primary" style="padding:4px 10px;font-size:12px;" data-keep="${escapeHtml(grp.keep_rel_path)}" data-cur="${escapeHtml(f.rel_path)}" onclick="compareFromBtn(this)">📖 打开TXT全文对比</button>${openTxtLink}</div>`
+            : `<div class="row-actions">${openTxtLink}<button class="btn" style="padding:4px 9px;font-size:12px;" data-group="${grp.group_id}" onclick="selectGroupDuplicates(${grp.group_id})">仅勾选本组重复项</button></div>`;
 
           const previewHtml = showPreview ? `
             <div class="preview-grid">
@@ -4144,7 +4648,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
                   onchange="toggleFileCheckbox(this)" />
                 <div>
                   <div class="file-name-line">
-                    <span class="file-name">${escapeHtml(f.filename)}</span>
+                    <a class="file-name-link" href="${rawTxtHref}" target="_blank" rel="noopener" title="点击直接在新标签页打开完整 TXT">${escapeHtml(f.filename)}</a>
                     ${keepBadge}
                     ${errTag}
                   </div>
@@ -4305,57 +4809,530 @@ INDEX_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    // ---------- 弹窗（双文件并排对比 / 隔离日志还原 / 扫描历史） ----------
+    // ---------- 全屏双栏 TXT 全文对比阅读器 / 隔离日志还原 / 扫描历史 ----------
+
+    const cmpState = {
+      leftRel: '',
+      rightRel: '',
+      clean: false,
+      syncScroll: true,
+      highlightDiff: true,
+      loadingMore: false,
+      markers: null,
+      left: null,
+      right: null,
+      focusLeftLine: null,
+      focusRightLine: null,
+      searchQuery: '',
+      nextSearchFrom: 0,
+    };
+    let syncingScrollSide = null;
+
+    function escapeRegExp(s) {
+      return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function highlightEscapedLine(rawLine, kw) {
+      const esc = escapeHtml(rawLine);
+      if (!kw) return esc;
+      const escKw = escapeHtml(kw);
+      if (!escKw) return esc;
+      try {
+        const re = new RegExp(escapeRegExp(escKw), 'gi');
+        return esc.replace(re, m => `<mark class="cmp-mark">${m}</mark>`);
+      } catch (_e) {
+        return esc;
+      }
+    }
+
+    function splitChunkLines(content) {
+      if (!content) return [];
+      const trimmedEnd = content.endsWith('\n') ? content.slice(0, -1) : content;
+      return trimmedEnd.split('\n');
+    }
+
+    function buildNormLineSet(content) {
+      const set = new Set();
+      const lines = splitChunkLines(content);
+      for (let i = 0; i < lines.length; i++) {
+        const norm = lines[i].replace(/[\s\u3000]+/g, '');
+        if (norm) set.add(norm);
+      }
+      return set;
+    }
+
+    function renderLinesHtml(side, content, startLine, otherNormSet, focusLine, kw) {
+      const lines = splitChunkLines(content);
+      if (lines.length === 0) {
+        return `<div style="padding:20px;color:var(--muted);text-align:center;">（当前区间无文本内容）</div>`;
+      }
+      const diffCls = side === 'left' ? 'is-diff-keep' : 'is-diff';
+      const showDiff = cmpState.highlightDiff;
+      const parts = new Array(lines.length);
+      for (let i = 0; i < lines.length; i++) {
+        const lnNo = startLine + i;
+        const txt = lines[i];
+        const norm = showDiff ? txt.replace(/[\s\u3000]+/g, '') : '';
+        const isDiff = showDiff && norm.length > 0 && !otherNormSet.has(norm);
+        const isFocus = focusLine !== null && lnNo === focusLine;
+        const cls = `txt-line${isDiff ? ' ' + diffCls : ''}${isFocus ? ' is-focus-line' : ''}`;
+        const idAttr = isFocus ? ` id="cmpFocus_${side}"` : '';
+        parts[i] = `<div class="${cls}"${idAttr}><span class="txt-ln">${lnNo}</span><span class="txt-tx">${highlightEscapedLine(txt, kw)}</span></div>`;
+      }
+      return parts.join('');
+    }
 
     async function compareFromBtn(btn) {
       const left = btn.getAttribute('data-keep');
       const right = btn.getAttribute('data-cur');
+      await openFullTxtCompare(left, right);
+    }
+
+    async function openFullTxtCompare(left, right) {
+      cmpState.leftRel = left;
+      cmpState.rightRel = right;
+      cmpState.markers = null;
+      cmpState.focusLeftLine = null;
+      cmpState.focusRightLine = null;
+      cmpState.searchQuery = '';
+      cmpState.nextSearchFrom = 0;
+
       const modal = document.getElementById('compareModal');
       const body = document.getElementById('compareBody');
+      const standBtn = document.getElementById('btnCmpStandaloneTab');
+      const standParams = new URLSearchParams({ left, right });
+      standBtn.href = `/compare?${standParams.toString()}`;
+      standBtn.style.display = document.body.classList.contains('standalone-compare') ? 'none' : 'inline-flex';
+      document.getElementById('cmpDiffSummaryBadge').textContent = '正在读取完整 TXT…';
+
       modal.classList.add('open');
-      body.innerHTML = '正在读取并清洗对比片段…';
+      body.innerHTML = `<div style="padding:36px;text-align:center;color:var(--muted);">正在直接打开双栏 TXT 全文并定位差异…</div>`;
+
+      await loadFullCompareWindow({ leftOffset: 0, rightOffset: 0, includeMarkers: true, append: false });
+    }
+
+    async function loadFullCompareWindow(opts = {}) {
+      const leftOffset = opts.leftOffset ?? 0;
+      const rightOffset = opts.rightOffset ?? leftOffset;
+      const includeMarkers = Boolean(opts.includeMarkers);
+      const append = Boolean(opts.append);
+      const searchKw = opts.searchQuery ?? '';
+      const searchFrom = opts.searchFrom ?? 0;
+
+      if (append) {
+        if (cmpState.loadingMore) return;
+        cmpState.loadingMore = true;
+      }
 
       try {
-        const q = new URLSearchParams({ left, right });
-        const res = await fetch(`/api/compare?${q.toString()}`);
+        const q = new URLSearchParams({
+          left: cmpState.leftRel,
+          right: cmpState.rightRel,
+          left_offset: String(leftOffset),
+          right_offset: String(rightOffset),
+          limit: '120000',
+          clean: cmpState.clean ? '1' : '0',
+          markers: includeMarkers ? '1' : '0',
+        });
+        if (searchKw) {
+          q.set('q', searchKw);
+          q.set('search_from', String(searchFrom));
+        }
+
+        const res = await fetch(`/api/compare/full?${q.toString()}`);
         const data = await res.json();
         if (!res.ok) {
-          body.innerHTML = `<p style="color:#fca5a5;">${escapeHtml(data.error || '加载失败')}</p>`;
+          document.getElementById('compareBody').innerHTML =
+            `<div style="padding:28px;color:#fca5a5;">${escapeHtml(data.error || '打开 TXT 失败')}</div>`;
           return;
         }
-        const L = data.left, R = data.right;
-        body.innerHTML = `
-          <div class="compare-cols">
-            <div class="compare-pane">
-              <div><span class="badge badge-keep">★ 推荐保留基准</span> <strong>${escapeHtml(L.filename)}</strong></div>
-              <div class="file-path">${escapeHtml(L.rel_path)}</div>
-              <div class="file-metrics"><span>有效字数: <strong>${L.effective_chars.toLocaleString()}</strong></span><span>大小: ${formatBytes(L.size_bytes)}</span><span>编码: ${escapeHtml(L.encoding)}</span></div>
-              <div class="compare-sec-title">【开头段落】</div>
-              <pre class="compare-pre">${escapeHtml(L.head)}</pre>
-              <div class="compare-sec-title">【中部采样】</div>
-              <pre class="compare-pre">${escapeHtml(L.middle)}</pre>
-              <div class="compare-sec-title">【结尾段落】</div>
-              <pre class="compare-pre">${escapeHtml(L.tail)}</pre>
-            </div>
-            <div class="compare-pane">
-              <div><span class="badge badge-similar">待对比版本</span> <strong>${escapeHtml(R.filename)}</strong></div>
-              <div class="file-path">${escapeHtml(R.rel_path)}</div>
-              <div class="file-metrics"><span>有效字数: <strong>${R.effective_chars.toLocaleString()}</strong></span><span>大小: ${formatBytes(R.size_bytes)}</span><span>编码: ${escapeHtml(R.encoding)}</span></div>
-              <div class="compare-sec-title">【开头段落】</div>
-              <pre class="compare-pre">${escapeHtml(R.head)}</pre>
-              <div class="compare-sec-title">【中部采样】</div>
-              <pre class="compare-pre">${escapeHtml(R.middle)}</pre>
-              <div class="compare-sec-title">【结尾段落】</div>
-              <pre class="compare-pre">${escapeHtml(R.tail)}</pre>
-            </div>
-          </div>`;
+
+        if (data.markers) {
+          cmpState.markers = data.markers;
+        }
+        if (data.search_hit) {
+          if (data.search_hit.found) {
+            cmpState.searchQuery = data.search_hit.query;
+            cmpState.nextSearchFrom = data.search_hit.next_search_from || 0;
+            cmpState.focusLeftLine = data.search_hit.left_match_line;
+            cmpState.focusRightLine = data.search_hit.right_match_line;
+          } else {
+            showToast(`未在全文中找到“${data.search_hit.query}”`);
+            return;
+          }
+        }
+
+        if (append && cmpState.left && cmpState.right) {
+          const leftOtherSet = buildNormLineSet(cmpState.right.content + data.right.content);
+          const rightOtherSet = buildNormLineSet(cmpState.left.content + data.left.content);
+
+          if (data.left.content && data.left.offset >= cmpState.left.end_offset) {
+            const lBox = document.getElementById('cmpLinesLeft');
+            if (lBox) {
+              lBox.insertAdjacentHTML(
+                'beforeend',
+                renderLinesHtml('left', data.left.content, data.left.start_line, leftOtherSet, null, cmpState.searchQuery)
+              );
+            }
+            cmpState.left.content += data.left.content;
+            cmpState.left.end_offset = data.left.end_offset;
+            cmpState.left.end_line = data.left.end_line;
+            cmpState.left.has_more = data.left.has_more;
+          }
+          if (data.right.content && data.right.offset >= cmpState.right.end_offset) {
+            const rBox = document.getElementById('cmpLinesRight');
+            if (rBox) {
+              rBox.insertAdjacentHTML(
+                'beforeend',
+                renderLinesHtml('right', data.right.content, data.right.start_line, rightOtherSet, null, cmpState.searchQuery)
+              );
+            }
+            cmpState.right.content += data.right.content;
+            cmpState.right.end_offset = data.right.end_offset;
+            cmpState.right.end_line = data.right.end_line;
+            cmpState.right.has_more = data.right.has_more;
+          }
+          updateCompareRangeLabels();
+        } else {
+          cmpState.left = data.left;
+          cmpState.right = data.right;
+          renderFullCompareShell();
+        }
       } catch (e) {
-        body.innerHTML = `<p style="color:#fca5a5;">加载失败: ${escapeHtml(e.message)}</p>`;
+        if (!append) {
+          document.getElementById('compareBody').innerHTML =
+            `<div style="padding:28px;color:#fca5a5;">打开 TXT 失败: ${escapeHtml(e.message)}</div>`;
+        }
+      } finally {
+        cmpState.loadingMore = false;
       }
     }
 
+    function renderFullCompareShell() {
+      const L = cmpState.left, R = cmpState.right;
+      const M = cmpState.markers || {};
+      const badgeEl = document.getElementById('cmpDiffSummaryBadge');
+      if (M.identical_raw) {
+        badgeEl.className = 'badge badge-keep';
+        badgeEl.textContent = '两份 TXT 原始文本 100% 完全一致';
+      } else if (M.first_diff && M.first_diff.label) {
+        badgeEl.className = M.first_diff.kind === 'content_diff' ? 'badge badge-similar' : 'badge badge-exact';
+        badgeEl.textContent = M.first_diff.label;
+      } else {
+        badgeEl.className = 'badge badge-exact';
+        badgeEl.textContent = '双栏 TXT 全文就绪';
+      }
+
+      if (document.body.classList.contains('standalone-compare')) {
+        document.title = `TXT对比: ${L.filename} vs ${R.filename}`;
+      }
+
+      const chapters = M.chapters || [];
+      const chapOptions = chapters.length > 0
+        ? `<option value="">📑 跳转章节（共 ${chapters.length} 处）…</option>` +
+          chapters.map((c, idx) => `<option value="${idx}">${escapeHtml(c.title)}</option>`).join('')
+        : `<option value="">（未检出标准章节标题）</option>`;
+
+      const diffBtnHtml = (!M.identical_raw && M.first_diff)
+        ? `<button class="btn" style="padding:4px 9px;font-size:12px;border-color:#f59e0b;color:#fcd34d;" onclick="jumpToFirstDiff()">⚡ 跳至首处差异</button>`
+        : '';
+      const shorterBtnHtml = M.shorter_end
+        ? `<button class="btn" style="padding:4px 9px;font-size:12px;border-color:#38bdf8;color:#7dd3fc;" onclick="jumpToShorterEnd()" title="${escapeHtml(M.shorter_end.label)}">📌 跳至短版末尾</button>`
+        : '';
+
+      const leftRawUrl = `/api/file/raw?path=${encodeURIComponent(L.rel_path)}`;
+      const rightRawUrl = `/api/file/raw?path=${encodeURIComponent(R.rel_path)}`;
+
+      const leftOtherSet = buildNormLineSet(R.content);
+      const rightOtherSet = buildNormLineSet(L.content);
+      const leftLinesHtml = renderLinesHtml('left', L.content, L.start_line, leftOtherSet, cmpState.focusLeftLine, cmpState.searchQuery);
+      const rightLinesHtml = renderLinesHtml('right', R.content, R.start_line, rightOtherSet, cmpState.focusRightLine, cmpState.searchQuery);
+
+      const body = document.getElementById('compareBody');
+      body.innerHTML = `
+        <div class="cmp-toolbar">
+          <div class="cmp-tool-group">
+            ${diffBtnHtml}
+            ${shorterBtnHtml}
+            <select class="cmp-select" id="selCmpChapter" onchange="onJumpChapter(this.value)" ${chapters.length === 0 ? 'disabled' : ''}>
+              ${chapOptions}
+            </select>
+            <button class="btn" style="padding:4px 8px;font-size:12px;" onclick="jumpComparePct(0)">开头</button>
+            <button class="btn" style="padding:4px 8px;font-size:12px;" onclick="jumpComparePct(0.25)">25%</button>
+            <button class="btn" style="padding:4px 8px;font-size:12px;" onclick="jumpComparePct(0.5)">50%</button>
+            <button class="btn" style="padding:4px 8px;font-size:12px;" onclick="jumpComparePct(0.75)">75%</button>
+            <button class="btn" style="padding:4px 8px;font-size:12px;" onclick="jumpComparePct(1)">末尾</button>
+          </div>
+          <div class="cmp-tool-group">
+            <input type="text" class="cmp-search-inp" id="inpCmpSearch" value="${escapeHtml(cmpState.searchQuery)}" placeholder="全文搜索词（回车下一处）" onkeydown="if(event.key==='Enter')searchInFullCompare()" />
+            <button class="btn" style="padding:4px 9px;font-size:12px;" onclick="searchInFullCompare()">🔍 查找</button>
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+              <input type="checkbox" id="chkCmpSyncScroll" ${cmpState.syncScroll ? 'checked' : ''} onchange="cmpState.syncScroll=this.checked" />
+              同步滚动
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+              <input type="checkbox" id="chkCmpHighlight" ${cmpState.highlightDiff ? 'checked' : ''} onchange="toggleCmpHighlight(this.checked)" />
+              高亮差异行
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="默认展示 100% 原始 TXT 文本；勾选后剥离 Discuz! 编辑/审核等版务行">
+              <input type="checkbox" id="chkCmpClean" ${cmpState.clean ? 'checked' : ''} onchange="toggleCmpClean(this.checked)" />
+              剥离版务行
+            </label>
+          </div>
+        </div>
+        <div class="cmp-cols-full">
+          <div class="cmp-pane-full">
+            <div class="cmp-pane-head">
+              <div style="min-width:0;flex:1;">
+                <div><span class="badge badge-keep">★ 推荐保留基准</span> <strong>${escapeHtml(L.filename)}</strong></div>
+                <div class="file-path">${escapeHtml(L.rel_path)}</div>
+                <div class="file-metrics" style="margin-top:4px;gap:10px;">
+                  <span>有效字数: <strong>${L.effective_chars.toLocaleString()}</strong></span>
+                  <span>总行数: ${L.total_lines.toLocaleString()}</span>
+                  <span>大小: ${formatBytes(L.size_bytes)}</span>
+                  <span>编码: ${escapeHtml(L.encoding)}</span>
+                  <span id="cmpRangeLeft" style="color:#93c5fd;"></span>
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <a class="btn" style="padding:4px 8px;font-size:12px;text-decoration:none;" href="${leftRawUrl}" target="_blank" rel="noopener">📄 直开完整TXT</a>
+                <a class="btn" style="padding:4px 8px;font-size:12px;text-decoration:none;" href="${leftRawUrl}&download=1">⬇ 下载</a>
+              </div>
+            </div>
+            <div class="cmp-pane-scroll" id="cmpScrollLeft" onscroll="onComparePaneScroll('left')">
+              <div id="cmpPrevNavLeft" class="cmp-chunk-nav" style="display:none;">
+                <button class="btn" style="font-size:12px;padding:4px 12px;" onclick="jumpComparePct(0)">⏫ 回到全文开头 (第 1 行)</button>
+              </div>
+              <div id="cmpLinesLeft">${leftLinesHtml}</div>
+              <div id="cmpMoreNavLeft" class="cmp-chunk-nav" style="display:none;">
+                <button class="btn" style="font-size:12px;padding:5px 14px;" onclick="loadNextCompareChunk()">⏬ 继续向下加载后续正文…</button>
+              </div>
+            </div>
+          </div>
+          <div class="cmp-pane-full">
+            <div class="cmp-pane-head">
+              <div style="min-width:0;flex:1;">
+                <div><span class="badge badge-similar">待对比重复项</span> <strong>${escapeHtml(R.filename)}</strong></div>
+                <div class="file-path">${escapeHtml(R.rel_path)}</div>
+                <div class="file-metrics" style="margin-top:4px;gap:10px;">
+                  <span>有效字数: <strong>${R.effective_chars.toLocaleString()}</strong></span>
+                  <span>总行数: ${R.total_lines.toLocaleString()}</span>
+                  <span>大小: ${formatBytes(R.size_bytes)}</span>
+                  <span>编码: ${escapeHtml(R.encoding)}</span>
+                  <span id="cmpRangeRight" style="color:#93c5fd;"></span>
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <a class="btn" style="padding:4px 8px;font-size:12px;text-decoration:none;" href="${rightRawUrl}" target="_blank" rel="noopener">📄 直开完整TXT</a>
+                <a class="btn" style="padding:4px 8px;font-size:12px;text-decoration:none;" href="${rightRawUrl}&download=1">⬇ 下载</a>
+              </div>
+            </div>
+            <div class="cmp-pane-scroll" id="cmpScrollRight" onscroll="onComparePaneScroll('right')">
+              <div id="cmpPrevNavRight" class="cmp-chunk-nav" style="display:none;">
+                <button class="btn" style="font-size:12px;padding:4px 12px;" onclick="jumpComparePct(0)">⏫ 回到全文开头 (第 1 行)</button>
+              </div>
+              <div id="cmpLinesRight">${rightLinesHtml}</div>
+              <div id="cmpMoreNavRight" class="cmp-chunk-nav" style="display:none;">
+                <button class="btn" style="font-size:12px;padding:5px 14px;" onclick="loadNextCompareChunk()">⏬ 继续向下加载后续正文…</button>
+              </div>
+            </div>
+          </div>
+        </div>`;
+
+      updateCompareRangeLabels();
+
+      requestAnimationFrame(() => {
+        const fLeft = document.getElementById('cmpFocus_left');
+        const fRight = document.getElementById('cmpFocus_right');
+        syncingScrollSide = 'init';
+        if (fLeft) fLeft.scrollIntoView({ block: 'center' });
+        if (fRight) fRight.scrollIntoView({ block: 'center' });
+        requestAnimationFrame(() => { syncingScrollSide = null; });
+      });
+    }
+
+    function updateCompareRangeLabels() {
+      const L = cmpState.left, R = cmpState.right;
+      if (!L || !R) return;
+      const lEl = document.getElementById('cmpRangeLeft');
+      const rEl = document.getElementById('cmpRangeRight');
+      if (lEl) {
+        const pct = L.total_chars > 0 ? Math.round((L.end_offset / L.total_chars) * 100) : 100;
+        lEl.textContent = `当前显示: 第 ${L.start_line.toLocaleString()}~${L.end_line.toLocaleString()} 行 (${pct}%)`;
+      }
+      if (rEl) {
+        const pct = R.total_chars > 0 ? Math.round((R.end_offset / R.total_chars) * 100) : 100;
+        rEl.textContent = `当前显示: 第 ${R.start_line.toLocaleString()}~${R.end_line.toLocaleString()} 行 (${pct}%)`;
+      }
+      const prevL = document.getElementById('cmpPrevNavLeft');
+      const prevR = document.getElementById('cmpPrevNavRight');
+      const moreL = document.getElementById('cmpMoreNavLeft');
+      const moreR = document.getElementById('cmpMoreNavRight');
+      if (prevL) prevL.style.display = L.has_prev ? 'block' : 'none';
+      if (prevR) prevR.style.display = R.has_prev ? 'block' : 'none';
+      if (moreL) moreL.style.display = L.has_more ? 'block' : 'none';
+      if (moreR) moreR.style.display = R.has_more ? 'block' : 'none';
+    }
+
+    function onComparePaneScroll(side) {
+      const src = document.getElementById(side === 'left' ? 'cmpScrollLeft' : 'cmpScrollRight');
+      if (!src) return;
+      const sideObj = side === 'left' ? cmpState.left : cmpState.right;
+      if (sideObj && sideObj.has_more && !cmpState.loadingMore) {
+        if (src.scrollHeight - src.scrollTop - src.clientHeight < 260) {
+          loadNextCompareChunk();
+        }
+      }
+      if (!cmpState.syncScroll) return;
+      if (syncingScrollSide && syncingScrollSide !== side) return;
+      const dst = document.getElementById(side === 'left' ? 'cmpScrollRight' : 'cmpScrollLeft');
+      if (!dst) return;
+      syncingScrollSide = side;
+      const maxSrc = Math.max(1, src.scrollHeight - src.clientHeight);
+      const maxDst = Math.max(0, dst.scrollHeight - dst.clientHeight);
+      if (Math.abs(src.scrollHeight - dst.scrollHeight) < 420) {
+        dst.scrollTop = Math.min(maxDst, src.scrollTop);
+      } else {
+        dst.scrollTop = (src.scrollTop / maxSrc) * maxDst;
+      }
+      requestAnimationFrame(() => { syncingScrollSide = null; });
+    }
+
+    async function loadNextCompareChunk() {
+      if (!cmpState.left || !cmpState.right || cmpState.loadingMore) return;
+      if (!cmpState.left.has_more && !cmpState.right.has_more) return;
+      await loadFullCompareWindow({
+        leftOffset: cmpState.left.end_offset,
+        rightOffset: cmpState.right.end_offset,
+        includeMarkers: false,
+        append: true,
+      });
+    }
+
+    async function jumpToFirstDiff() {
+      const fd = cmpState.markers && cmpState.markers.first_diff;
+      if (!fd) return;
+      cmpState.focusLeftLine = fd.left_line || null;
+      cmpState.focusRightLine = fd.right_line || null;
+      await loadFullCompareWindow({
+        leftOffset: fd.left_offset || 0,
+        rightOffset: fd.right_offset || 0,
+        includeMarkers: false,
+        append: false,
+      });
+    }
+
+    async function jumpToShorterEnd() {
+      const se = cmpState.markers && cmpState.markers.shorter_end;
+      if (!se) return;
+      const fd = cmpState.markers && cmpState.markers.first_diff;
+      cmpState.focusLeftLine = (fd && fd.kind === 'shorter_cutoff') ? fd.left_line : null;
+      cmpState.focusRightLine = (fd && fd.kind === 'shorter_cutoff') ? fd.right_line : null;
+      await loadFullCompareWindow({
+        leftOffset: se.left_offset || 0,
+        rightOffset: se.right_offset || 0,
+        includeMarkers: false,
+        append: false,
+      });
+    }
+
+    async function onJumpChapter(idxStr) {
+      if (idxStr === '') return;
+      const chaps = (cmpState.markers && cmpState.markers.chapters) || [];
+      const ch = chaps[Number(idxStr)];
+      if (!ch) return;
+      cmpState.focusLeftLine = null;
+      cmpState.focusRightLine = null;
+      await loadFullCompareWindow({
+        leftOffset: ch.left_offset || 0,
+        rightOffset: ch.right_offset || 0,
+        includeMarkers: false,
+        append: false,
+      });
+    }
+
+    async function jumpComparePct(pct) {
+      if (!cmpState.left || !cmpState.right) return;
+      cmpState.focusLeftLine = null;
+      cmpState.focusRightLine = null;
+      const lTotal = cmpState.left.total_chars || 0;
+      const rTotal = cmpState.right.total_chars || 0;
+      const lTarget = pct >= 1 ? Math.max(0, lTotal - 40000) : Math.floor(lTotal * pct);
+      const rTarget = pct >= 1 ? Math.max(0, rTotal - 40000) : Math.floor(rTotal * pct);
+      await loadFullCompareWindow({
+        leftOffset: lTarget,
+        rightOffset: rTarget,
+        includeMarkers: false,
+        append: false,
+      });
+      if (pct >= 1) {
+        requestAnimationFrame(() => {
+          const sL = document.getElementById('cmpScrollLeft');
+          const sR = document.getElementById('cmpScrollRight');
+          syncingScrollSide = 'init';
+          if (sL) sL.scrollTop = sL.scrollHeight;
+          if (sR) sR.scrollTop = sR.scrollHeight;
+          requestAnimationFrame(() => { syncingScrollSide = null; });
+        });
+      }
+    }
+
+    async function searchInFullCompare() {
+      const inp = document.getElementById('inpCmpSearch');
+      const kw = (inp ? inp.value : '').trim();
+      if (!kw) {
+        cmpState.searchQuery = '';
+        cmpState.nextSearchFrom = 0;
+        renderFullCompareShell();
+        return;
+      }
+      if (kw !== cmpState.searchQuery) {
+        cmpState.nextSearchFrom = 0;
+      }
+      await loadFullCompareWindow({
+        leftOffset: 0,
+        rightOffset: 0,
+        includeMarkers: false,
+        append: false,
+        searchQuery: kw,
+        searchFrom: cmpState.nextSearchFrom,
+      });
+    }
+
+    function toggleCmpHighlight(enabled) {
+      cmpState.highlightDiff = Boolean(enabled);
+      if (cmpState.left && cmpState.right) {
+        const sL = document.getElementById('cmpScrollLeft')?.scrollTop || 0;
+        const sR = document.getElementById('cmpScrollRight')?.scrollTop || 0;
+        renderFullCompareShell();
+        const nL = document.getElementById('cmpScrollLeft');
+        const nR = document.getElementById('cmpScrollRight');
+        if (nL) nL.scrollTop = sL;
+        if (nR) nR.scrollTop = sR;
+      }
+    }
+
+    async function toggleCmpClean(enabled) {
+      cmpState.clean = Boolean(enabled);
+      cmpState.focusLeftLine = null;
+      cmpState.focusRightLine = null;
+      await loadFullCompareWindow({
+        leftOffset: cmpState.left ? cmpState.left.offset : 0,
+        rightOffset: cmpState.right ? cmpState.right.offset : 0,
+        includeMarkers: true,
+        append: false,
+      });
+    }
+
     function closeCompareModal() {
+      if (document.body.classList.contains('standalone-compare')) {
+        window.close();
+        window.location.href = '/';
+        return;
+      }
       document.getElementById('compareModal').classList.remove('open');
+      cmpState.left = null;
+      cmpState.right = null;
     }
 
     async function openLogsModal() {
@@ -4479,6 +5456,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
 
     (async function init() {
+      const urlParams = new URLSearchParams(window.location.search);
+      if (window.location.pathname === '/compare' && urlParams.get('left') && urlParams.get('right')) {
+        document.body.classList.add('standalone-compare');
+        await openFullTxtCompare(urlParams.get('left'), urlParams.get('right'));
+        return;
+      }
+
       await loadConfig();
       const [stRes, clRes] = await Promise.all([
         fetch('/api/scan/status'),
@@ -4561,6 +5545,51 @@ class DedupHTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_txt_file(
+        self,
+        rel_path: str,
+        download: bool = False,
+        original_bytes: bool = False,
+    ) -> None:
+        full_path, _enc, utf8_payload = self.service.open_txt_file(
+            rel_path, raw_bytes=(download or original_bytes)
+        )
+        disp_type = "attachment" if download else "inline"
+        encoded_fname = quote(full_path.name)
+        ascii_fallback = re.sub(r"[^\x20-\x7e]", "_", full_path.name).replace('"', "_")
+
+        if utf8_payload is not None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(utf8_payload)))
+            self.send_header(
+                "Content-Disposition",
+                f"{disp_type}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_fname}",
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(utf8_payload)
+        else:
+            file_size = full_path.stat().st_size
+            self.send_response(HTTPStatus.OK)
+            self.send_header(
+                "Content-Type",
+                "application/octet-stream" if download else "text/plain",
+            )
+            self.send_header("Content-Length", str(file_size))
+            self.send_header(
+                "Content-Disposition",
+                f"{disp_type}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_fname}",
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            with full_path.open("rb") as fp:
+                while True:
+                    buf = fp.read(65536)
+                    if not buf:
+                        break
+                    self.wfile.write(buf)
+
     def _read_json_body(self) -> Dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length <= 0:
@@ -4575,8 +5604,46 @@ class DedupHTTPHandler(BaseHTTPRequestHandler):
         route = parsed.path
 
         try:
-            if route in ("/", "/index.html"):
+            if route in ("/", "/index.html", "/compare"):
                 self._send_html(INDEX_HTML)
+            elif route == "/api/file/raw":
+                qs = parse_qs(parsed.query)
+                rel_p = (qs.get("path") or [""])[0]
+                if not rel_p:
+                    self._send_json({"error": "缺少文件路径参数 path"}, HTTPStatus.BAD_REQUEST)
+                    return
+                dl = _parse_bool_flag((qs.get("download") or ["0"])[0], False)
+                orig = _parse_bool_flag((qs.get("original") or ["0"])[0], False)
+                self._send_txt_file(rel_p, download=dl, original_bytes=orig)
+            elif route == "/api/compare/full":
+                qs = parse_qs(parsed.query)
+                left = (qs.get("left") or [""])[0]
+                right = (qs.get("right") or [""])[0]
+                if not left or not right:
+                    self._send_json({"error": "缺少对比文件路径参数 left / right"}, HTTPStatus.BAD_REQUEST)
+                    return
+                base_off_str = (qs.get("left_offset") or qs.get("offset") or ["0"])[0]
+                l_off = int(base_off_str or "0")
+                raw_r_off = (qs.get("right_offset") or [""])[0].strip()
+                r_off = int(raw_r_off) if raw_r_off != "" else None
+                lim = int((qs.get("limit") or ["120000"])[0] or "120000")
+                clean_flag = _parse_bool_flag((qs.get("clean") or ["0"])[0], False)
+                markers_flag = _parse_bool_flag((qs.get("markers") or ["1"])[0], True)
+                sq = (qs.get("q") or qs.get("search_query") or [""])[0]
+                s_from = int((qs.get("search_from") or ["0"])[0] or "0")
+                self._send_json(
+                    self.service.get_full_txt_comparison(
+                        left_rel=left,
+                        right_rel=right,
+                        left_offset=l_off,
+                        right_offset=r_off,
+                        limit=lim,
+                        clean=clean_flag,
+                        include_markers=markers_flag,
+                        search_query=sq,
+                        search_from=s_from,
+                    )
+                )
             elif route == "/api/health":
                 # 借由容器周期性健康检查顺带触发超时空闲分组缓存回收（零额外后台轮询线程开销）
                 self.service.maybe_evict_idle_cache(force=False)

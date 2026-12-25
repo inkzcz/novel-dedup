@@ -4,7 +4,7 @@ FROM ${BASE_IMAGE}
 LABEL maintainer="Novel-Duplicate-Finder" \
       description="Lightweight NAS .txt novel deduplication and safe quarantine Web UI"
 
-ENV APP_VERSION=1.5.0 \
+ENV APP_VERSION=1.6.0 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     MALLOC_ARENA_MAX=2 \
